@@ -26,49 +26,65 @@ function getGeminiClient(): GoogleGenAI {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '8mb' }));
 
   app.post('/api/scan-receipt', async (req, res) => {
     try {
-      const { imageDataUrl } = req.body as { imageDataUrl?: string };
+      const { imageDataUrl, pdfText } = req.body as {
+        imageDataUrl?: string;
+        pdfText?: string;
+      };
       if (!imageDataUrl || typeof imageDataUrl !== 'string') {
-        res.status(400).json({ error: 'Missing imageDataUrl payload.' });
+        res.status(400).json({ error: 'Missing receipt payload.' });
         return;
       }
 
-      const match = imageDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      const match = imageDataUrl.match(
+        /^data:(image\/[a-zA-Z0-9.+-]+|application\/pdf);base64,(.+)$/
+      );
       if (!match) {
-        res.status(400).json({ error: 'Invalid base64 image data URL.' });
+        res.status(400).json({
+          error: 'Invalid base64 receipt payload. Supported formats: image or PDF.',
+        });
         return;
       }
 
       const mimeType = match[1];
       const base64Data = match[2];
 
+      const parts: Array<
+        { inlineData: { mimeType: string; data: string } } | { text: string }
+      > = [
+        {
+          inlineData: {
+            mimeType,
+            data: base64Data,
+          },
+        },
+        {
+          text: [
+            'Extract payment details from this Malaysian bank transfer, DuitNow QR, FPX, Maybank2u, CIMB Clicks, Bank Islam, or cash receipt slip (image or PDF).',
+            'Return accurate values:',
+            '- amount: numeric value in Malaysian Ringgit (RM), e.g. 250 or 125.50 (0 if unreadable).',
+            '- transactionDate: ISO date YYYY-MM-DD (empty string if unreadable).',
+            '- billingMonth: YYYY-MM derived from the transaction date or stated rental month (empty string if unreadable).',
+            '- paymentMethod: strictly one of "DuitNow QR", "Online Transfer", or "Cash". Use "DuitNow QR" if DuitNow QR is shown, "Online Transfer" for Maybank/CIMB/Bank Islam/RHB/FPX/IBG/DuitNow Transfer, or "Cash" for cash slips.',
+            '- bankRefNo: bank reference number, transaction ID, DuitNow Ref, or receipt reference (empty string if none).',
+            '- payerName: name of the sender / payer account holder if visible (empty string if not visible).',
+            pdfText && typeof pdfText === 'string' && pdfText.trim()
+              ? `\nExtracted PDF text layer for verification:\n${pdfText.trim().slice(0, 6000)}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        },
+      ];
+
       const ai = getGeminiClient();
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: base64Data,
-              },
-            },
-            {
-              text: [
-                'Extract payment details from this Malaysian bank transfer, DuitNow QR, FPX, or cash receipt slip.',
-                'Return accurate values:',
-                '- amount: numeric value in Malaysian Ringgit (RM), e.g. 250 or 125.50 (0 if unreadable).',
-                '- transactionDate: ISO date YYYY-MM-DD (empty string if unreadable).',
-                '- billingMonth: YYYY-MM derived from the transaction date or stated rental month (empty string if unreadable).',
-                '- paymentMethod: strictly one of "DuitNow QR", "Online Transfer", or "Cash". Use "DuitNow QR" if DuitNow QR is shown, "Online Transfer" for Maybank/CIMB/Bank Islam/RHB/FPX/IBG/DuitNow Transfer, or "Cash" for cash slips.',
-                '- bankRefNo: bank reference number, transaction ID, or receipt reference (empty string if none).',
-                '- payerName: name of the sender / payer account holder if visible (empty string if not visible).',
-              ].join('\n'),
-            },
-          ],
+          parts,
         },
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },

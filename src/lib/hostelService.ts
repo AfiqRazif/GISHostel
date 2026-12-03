@@ -2722,6 +2722,9 @@ export interface CreatePaymentInput {
   status: PaymentStatus;
   notes: string;
   proofImageData?: string | null;
+  receiptMimeType?: string | null;
+  receiptFileName?: string | null;
+  receiptFileSize?: number | null;
   physicalReceiptStatus?: PhysicalReceiptStatus;
   physicalReceiptNo?: string;
 }
@@ -2791,6 +2794,12 @@ export async function createPayment(
       status: input.status,
       notes: input.notes.trim().slice(0, FIELD_LIMITS.notes.max),
       proofImageData: input.proofImageData || null,
+      receiptMimeType: input.receiptMimeType ? input.receiptMimeType.slice(0, 64) : null,
+      receiptFileName: input.receiptFileName ? input.receiptFileName.slice(0, 160) : null,
+      receiptFileSize:
+        typeof input.receiptFileSize === 'number' && Number.isFinite(input.receiptFileSize)
+          ? Math.max(0, Math.round(input.receiptFileSize))
+          : null,
       physicalReceiptStatus: physStatus,
       physicalReceiptNo: physNo,
       receiptIssuedBy: physStatus === 'Issued' ? email : null,
@@ -3337,6 +3346,9 @@ export interface CreateFirstRegistrationPackageInput {
   status: PaymentStatus;
   notes: string;
   proofImageData?: string | null;
+  receiptMimeType?: string | null;
+  receiptFileName?: string | null;
+  receiptFileSize?: number | null;
   physicalReceiptStatus?: PhysicalReceiptStatus;
   physicalReceiptNo?: string;
 }
@@ -3452,6 +3464,16 @@ export async function createFirstRegistrationPackagePayment(
       status: input.status,
       notes: entryNotes,
       proofImageData: idx === 0 ? input.proofImageData || null : null,
+      receiptMimeType:
+        idx === 0 && input.receiptMimeType ? input.receiptMimeType.slice(0, 64) : null,
+      receiptFileName:
+        idx === 0 && input.receiptFileName ? input.receiptFileName.slice(0, 160) : null,
+      receiptFileSize:
+        idx === 0 &&
+        typeof input.receiptFileSize === 'number' &&
+        Number.isFinite(input.receiptFileSize)
+          ? Math.max(0, Math.round(input.receiptFileSize))
+          : null,
       physicalReceiptStatus: physStatus,
       physicalReceiptNo: physNo,
       receiptIssuedBy: physStatus === 'Issued' ? email : null,
@@ -3494,6 +3516,9 @@ export interface CreateBulkArrearsPaymentInput {
   status: PaymentStatus;
   notes: string;
   proofImageData?: string | null;
+  receiptMimeType?: string | null;
+  receiptFileName?: string | null;
+  receiptFileSize?: number | null;
   physicalReceiptStatus?: PhysicalReceiptStatus;
   physicalReceiptNo?: string;
 }
@@ -3587,6 +3612,16 @@ export async function createBulkArrearsPayment(
       status: input.status,
       notes: entryNotes,
       proofImageData: idx === 0 ? input.proofImageData || null : null,
+      receiptMimeType:
+        idx === 0 && input.receiptMimeType ? input.receiptMimeType.slice(0, 64) : null,
+      receiptFileName:
+        idx === 0 && input.receiptFileName ? input.receiptFileName.slice(0, 160) : null,
+      receiptFileSize:
+        idx === 0 &&
+        typeof input.receiptFileSize === 'number' &&
+        Number.isFinite(input.receiptFileSize)
+          ? Math.max(0, Math.round(input.receiptFileSize))
+          : null,
       physicalReceiptStatus: physStatus,
       physicalReceiptNo: physNo,
       receiptIssuedBy: physStatus === 'Issued' ? email : null,
@@ -3624,6 +3659,9 @@ export interface UpdatePaymentInput {
   status: PaymentStatus;
   notes: string;
   proofImageData?: string | null;
+  receiptMimeType?: string | null;
+  receiptFileName?: string | null;
+  receiptFileSize?: number | null;
   physicalReceiptStatus?: PhysicalReceiptStatus;
   physicalReceiptNo?: string;
 }
@@ -3684,6 +3722,23 @@ export async function updatePayment(
     };
     if (input.proofImageData !== undefined) {
       payload.proofImageData = input.proofImageData;
+    }
+    if (input.receiptMimeType !== undefined) {
+      payload.receiptMimeType = input.receiptMimeType
+        ? input.receiptMimeType.slice(0, 64)
+        : null;
+    }
+    if (input.receiptFileName !== undefined) {
+      payload.receiptFileName = input.receiptFileName
+        ? input.receiptFileName.slice(0, 160)
+        : null;
+    }
+    if (input.receiptFileSize !== undefined) {
+      payload.receiptFileSize =
+        typeof input.receiptFileSize === 'number' &&
+        Number.isFinite(input.receiptFileSize)
+          ? Math.max(0, Math.round(input.receiptFileSize))
+          : null;
     }
     if (input.physicalReceiptStatus !== undefined) {
       payload.physicalReceiptStatus = input.physicalReceiptStatus;

@@ -276,6 +276,9 @@ export interface Payment {
   status: PaymentStatus;
   notes: string;
   proofImageData?: string | null;
+  receiptMimeType?: string | null;
+  receiptFileName?: string | null;
+  receiptFileSize?: number | null;
   physicalReceiptStatus?: PhysicalReceiptStatus;
   physicalReceiptNo?: string;
   receiptIssuedBy?: string | null;
@@ -605,6 +608,24 @@ export function getPaymentRecordedBy(p: Payment): string {
 
 export function getPhysicalReceiptStatus(p: Payment): PhysicalReceiptStatus {
   return p.physicalReceiptStatus === 'Issued' ? 'Issued' : 'Pending Issuance';
+}
+
+export function isPdfReceipt(input?: {
+  proofImageData?: string | null;
+  receiptMimeType?: string | null;
+  receiptFileName?: string | null;
+} | null): boolean {
+  if (!input) return false;
+  const mime = (input.receiptMimeType || '').trim().toLowerCase();
+  if (mime === 'application/pdf' || mime.endsWith('/pdf')) {
+    return true;
+  }
+  const data = (input.proofImageData || '').trim().toLowerCase();
+  if (data.startsWith('data:application/pdf') || /\.pdf(\?.*)?$/i.test(data)) {
+    return true;
+  }
+  const fileName = (input.receiptFileName || '').trim().toLowerCase();
+  return fileName.endsWith('.pdf');
 }
 
 export function normalizeStaffLoginEmail(identifier: string): string {

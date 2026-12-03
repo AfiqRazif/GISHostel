@@ -2,8 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Building2,
   Check,
+  Download,
+  ExternalLink,
+  Eye,
   FileCheck2,
   FileSpreadsheet,
+  FileText,
   Image as ImageIcon,
   Loader2,
   Pencil,
@@ -32,6 +36,7 @@ import {
   HOSTEL_LOCATIONS,
   HostelLocation,
   isCashPaymentType,
+  isPdfReceipt,
   isRentCreditType,
   Payment,
   PAYMENT_METHODS,
@@ -56,8 +61,19 @@ import {
   markPhysicalReceiptIssued,
   updatePayment,
 } from '../lib/hostelService';
+import {
+  dataUrlToBlob,
+  extractPdfTextLayer,
+  formatFileSize,
+  parseBankPdfReceiptText,
+  readFileAsDataUrl,
+  renderPdfFirstPageToJpegDataUrl,
+} from '../lib/pdfReceiptParser';
 import { BulkImportModal } from './BulkImportModal';
 import { StatusBadge } from './StatusBadge';
+
+const MAX_RECEIPT_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_FIRESTORE_PROOF_DATA_URL_CHARS = 920_000; // Fits safely within 1 MiB Firestore document cap
 
 interface ScannedReceiptResult {
   amount: number;
@@ -154,12 +170,23 @@ export function PaymentsTab({
   const [notes, setNotes] = useState('');
   const [applyLeniencyWaiver, setApplyLeniencyWaiver] = useState(true);
   const [proofImageData, setProofImageData] = useState<string | null>(null);
+  const [receiptMimeType, setReceiptMimeType] = useState<string | null>(null);
+  const [receiptFileName, setReceiptFileName] = useState<string | null>(null);
+  const [receiptFileSize, setReceiptFileSize] = useState<number | null>(null);
+  const [livePdfBlobUrl, setLivePdfBlobUrl] = useState<string | null>(null);
+  const [modalPdfPreviewOpen, setModalPdfPreviewOpen] = useState(false);
   const [scanningProof, setScanningProof] = useState(false);
   const [aiScanInfo, setAiScanInfo] = useState<{
     status: 'verified' | 'warning';
+    source?: 'pdf' | 'ai';
     payerName?: string;
     message: string;
   } | null>(null);
+  const manualFieldEditsRef = useRef<{
+    amount: boolean;
+    paymentDate: boolean;
+    bankRefNo: boolean;
+  }>({ amount: false, paymentDate: false, bankRefNo: false });
 
   // Edit Payment modal
   const [editingPayment, setEditingPayment] = useState<Payment | null>(null);
@@ -183,6 +210,67 @@ export function PaymentsTab({
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (livePdfBlobUrl) {
+        URL.revokeObjectURL(livePdfBlobUrl);
+      }
+    };
+  }, [livePdfBlobUrl]);
+
+  const modalAttachedIsPdf = useMemo(
+    () =>
+      Boolean(livePdfBlobUrl) ||
+      isPdfReceipt({
+        proofImageData,
+        receiptMimeType,
+        receiptFileName,
+      }),
+    [livePdfBlobUrl, proofImageData, receiptMimeType, receiptFileName]
+  );
+
+  const modalPdfBlobUrl = useMemo(() => {
+    if (livePdfBlobUrl) return livePdfBlobUrl;
+    if (!proofImageData || !isPdfReceipt({ proofImageData, receiptMimeType, receiptFileName })) {
+      return null;
+    }
+    const blob = dataUrlToBlob(proofImageData);
+    return blob ? URL.createObjectURL(blob) : null;
+  }, [livePdfBlobUrl, proofImageData, receiptMimeType, receiptFileName]);
+
+  useEffect(() => {
+    if (!modalPdfBlobUrl || modalPdfBlobUrl === livePdfBlobUrl) return;
+    return () => {
+      URL.revokeObjectURL(modalPdfBlobUrl);
+    };
+  }, [modalPdfBlobUrl, livePdfBlobUrl]);
+
+  const viewingProofIsPdf = useMemo(
+    () => isPdfReceipt(viewingProofPayment),
+    [viewingProofPayment]
+  );
+
+  const viewingProofPdfBlobUrl = useMemo(() => {
+    if (!viewingProofPayment?.proofImageData || !viewingProofIsPdf) return null;
+    if (!viewingProofPayment.proofImageData.startsWith('data:')) {
+      return viewingProofPayment.proofImageData;
+    }
+    const blob = dataUrlToBlob(viewingProofPayment.proofImageData);
+    return blob ? URL.createObjectURL(blob) : null;
+  }, [viewingProofPayment, viewingProofIsPdf]);
+
+  useEffect(() => {
+    if (
+      !viewingProofPdfBlobUrl ||
+      !viewingProofPayment?.proofImageData?.startsWith('data:')
+    ) {
+      return;
+    }
+    return () => {
+      URL.revokeObjectURL(viewingProofPdfBlobUrl);
+    };
+  }, [viewingProofPdfBlobUrl, viewingProofPayment]);
 
   const sortedStudents = useMemo(() => {
     return [...students].sort((a, b) => {
@@ -265,7 +353,13 @@ export function PaymentsTab({
     setNotes('Arrears settlement');
     setApplyLeniencyWaiver(true);
     setProofImageData(null);
+    setReceiptMimeType(null);
+    setReceiptFileName(null);
+    setReceiptFileSize(null);
+    setLivePdfBlobUrl(null);
+    setModalPdfPreviewOpen(false);
     setAiScanInfo(null);
+    manualFieldEditsRef.current = { amount: false, paymentDate: false, bankRefNo: false };
     setShowAddModal(true);
   }, [prefillRequest]);
 
@@ -495,6 +589,16 @@ export function PaymentsTab({
     searchQuery,
   ]);
 
+  const clearAttachedProof = () => {
+    setProofImageData(null);
+    setReceiptMimeType(null);
+    setReceiptFileName(null);
+    setReceiptFileSize(null);
+    setLivePdfBlobUrl(null);
+    setModalPdfPreviewOpen(false);
+    setAiScanInfo(null);
+  };
+
   const handleOpenAddModal = () => {
     const curMonth = getCurrentMonthISO();
     setFormError(null);
@@ -517,8 +621,8 @@ export function PaymentsTab({
     setStatus('Paid');
     setNotes('');
     setApplyLeniencyWaiver(true);
-    setProofImageData(null);
-    setAiScanInfo(null);
+    clearAttachedProof();
+    manualFieldEditsRef.current = { amount: false, paymentDate: false, bankRefNo: false };
     setShowAddModal(true);
   };
 
@@ -532,11 +636,188 @@ export function PaymentsTab({
 
     setFormError(null);
     setAiScanInfo(null);
+
+    if (file.size > MAX_RECEIPT_FILE_BYTES) {
+      setFormError(
+        `Receipt file "${file.name}" is ${formatFileSize(file.size)}, which exceeds the 5 MB upload limit. Please select a smaller PDF or image file.`
+      );
+      return;
+    }
+
+    const lowerName = file.name.toLowerCase();
+    const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
+    const isImage =
+      file.type.startsWith('image/') ||
+      /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(lowerName);
+
+    if (!isPdf && !isImage) {
+      setFormError(
+        `Unsupported file format for "${file.name}". Please upload a PDF (.pdf) or image (JPG, PNG, WEBP).`
+      );
+      return;
+    }
+
     setScanningProof(true);
 
     try {
+      if (isPdf) {
+        const arrayBuffer = await file.arrayBuffer();
+        const fullPdfDataUrl = await readFileAsDataUrl(file);
+        const blobUrl = URL.createObjectURL(file);
+        setLivePdfBlobUrl(blobUrl);
+        setReceiptFileName(file.name);
+        setReceiptFileSize(file.size);
+
+        let oversizedForDoc = false;
+        if (fullPdfDataUrl.length <= MAX_FIRESTORE_PROOF_DATA_URL_CHARS) {
+          setProofImageData(fullPdfDataUrl);
+          setReceiptMimeType('application/pdf');
+        } else {
+          oversizedForDoc = true;
+          const snapshotJpeg = await renderPdfFirstPageToJpegDataUrl(arrayBuffer);
+          setProofImageData(snapshotJpeg);
+          setReceiptMimeType('image/jpeg');
+        }
+
+        if (!autoScan) {
+          setScanningProof(false);
+          return;
+        }
+
+        let pdfText = '';
+        let parsedAmount = 0;
+        let parsedDate = '';
+        let parsedMonth = '';
+        let parsedMethod: 'DuitNow QR' | 'Online Transfer' | 'Cash' = 'Online Transfer';
+        let parsedRef = '';
+        let parsedPayer = '';
+
+        try {
+          pdfText = await extractPdfTextLayer(arrayBuffer);
+          if (pdfText) {
+            const localParsed = parseBankPdfReceiptText(pdfText);
+            parsedAmount = localParsed.amount;
+            parsedDate = localParsed.transactionDate;
+            parsedMonth = localParsed.billingMonth;
+            parsedMethod = localParsed.paymentMethod;
+            parsedRef = localParsed.bankRefNo;
+            parsedPayer = localParsed.payerName;
+          }
+        } catch {
+          // Fall through to Gemini endpoint if local PDF text extraction encounters an encrypted/unusual stream
+        }
+
+        // Fallback or enrich with /api/scan-receipt if key fields are missing (e.g. image-only scanned PDF)
+        if (!parsedAmount || !parsedRef || !parsedDate) {
+          try {
+            const resp = await fetch('/api/scan-receipt', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ imageDataUrl: fullPdfDataUrl, pdfText }),
+            });
+            if (resp.ok) {
+              const aiData = (await resp.json()) as ScannedReceiptResult;
+              if (!parsedAmount && aiData.amount > 0) parsedAmount = aiData.amount;
+              if (!parsedDate && aiData.transactionDate) parsedDate = aiData.transactionDate;
+              if (!parsedMonth && aiData.billingMonth) parsedMonth = aiData.billingMonth;
+              if (!parsedRef && aiData.bankRefNo) parsedRef = aiData.bankRefNo;
+              if (!parsedPayer && aiData.payerName) parsedPayer = aiData.payerName;
+              if (
+                aiData.paymentMethod === 'DuitNow QR' ||
+                aiData.paymentMethod === 'Online Transfer' ||
+                aiData.paymentMethod === 'Cash'
+              ) {
+                parsedMethod = aiData.paymentMethod;
+              }
+            }
+          } catch {
+            // Keep locally parsed fields if server AI scan is unavailable
+          }
+        }
+
+        const filledLabels: string[] = [];
+        const currentAmountValue =
+          recordMode === 'Bulk Arrears / Multi-Month Rent'
+            ? bulkLumpSumAmount
+            : amount;
+
+        if (
+          parsedAmount > 0 &&
+          (!currentAmountValue.trim() || !manualFieldEditsRef.current.amount)
+        ) {
+          if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+            setBulkLumpSumAmount(parsedAmount.toFixed(2));
+          } else {
+            setAmount(parsedAmount.toFixed(2));
+          }
+          filledLabels.push(`Amount (${formatRM(parsedAmount)})`);
+        }
+
+        if (
+          parsedRef &&
+          (!bankRefNo.trim() || !manualFieldEditsRef.current.bankRefNo)
+        ) {
+          setBankRefNo(parsedRef);
+          filledLabels.push(`Ref (${parsedRef})`);
+        }
+
+        if (
+          parsedDate &&
+          (!paymentDate.trim() || !manualFieldEditsRef.current.paymentDate)
+        ) {
+          setPaymentDate(parsedDate);
+          filledLabels.push(`Date (${parsedDate})`);
+          const derivedMonth = parsedMonth || parsedDate.slice(0, 7);
+          if (derivedMonth) {
+            setBillingMonth(derivedMonth);
+            if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+              setBulkStartingMonth(derivedMonth);
+            }
+          }
+        }
+
+        if (
+          parsedMethod === 'DuitNow QR' ||
+          parsedMethod === 'Online Transfer' ||
+          parsedMethod === 'Cash'
+        ) {
+          setPaymentMethod(parsedMethod);
+        }
+
+        if (filledLabels.length > 0) {
+          setAiScanInfo({
+            status: 'verified',
+            source: 'pdf',
+            payerName: parsedPayer,
+            message: [
+              `Auto-filled: ${filledLabels.join(' · ')}`,
+              parsedPayer ? `Payer: ${parsedPayer}` : '',
+              oversizedForDoc
+                ? 'PDF > 680 KB: a compressed page-1 preview will be saved to the ledger.'
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' — '),
+          });
+        } else {
+          setAiScanInfo({
+            status: 'warning',
+            source: 'pdf',
+            message: oversizedForDoc
+              ? 'PDF attached (compressed page-1 snapshot will be archived), but no amount/ref/date text layer could be matched. Please enter details manually.'
+              : 'PDF attached, but no readable bank transfer fields were detected automatically. Please verify or enter details manually.',
+          });
+        }
+        return;
+      }
+
+      // Standard image upload flow
       const compressedDataUrl = await compressReceiptImage(file);
+      setLivePdfBlobUrl(null);
       setProofImageData(compressedDataUrl);
+      setReceiptMimeType('image/jpeg');
+      setReceiptFileName(file.name);
+      setReceiptFileSize(file.size);
 
       if (!autoScan) {
         setScanningProof(false);
@@ -555,20 +836,30 @@ export function PaymentsTab({
       }
 
       const extracted = (await resp.json()) as ScannedReceiptResult;
-      if (extracted.amount > 0) {
+      const curAmtVal =
+        recordMode === 'Bulk Arrears / Multi-Month Rent'
+          ? bulkLumpSumAmount
+          : amount;
+      if (
+        extracted.amount > 0 &&
+        (!curAmtVal.trim() || !manualFieldEditsRef.current.amount)
+      ) {
         if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
           setBulkLumpSumAmount(extracted.amount.toFixed(2));
         } else {
           setAmount(extracted.amount.toFixed(2));
         }
       }
-      if (extracted.transactionDate) {
+      if (
+        extracted.transactionDate &&
+        (!paymentDate.trim() || !manualFieldEditsRef.current.paymentDate)
+      ) {
         setPaymentDate(extracted.transactionDate);
-      }
-      if (extracted.billingMonth) {
-        setBillingMonth(extracted.billingMonth);
-        if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
-          setBulkStartingMonth(extracted.billingMonth);
+        if (extracted.billingMonth) {
+          setBillingMonth(extracted.billingMonth);
+          if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+            setBulkStartingMonth(extracted.billingMonth);
+          }
         }
       }
       if (
@@ -578,12 +869,16 @@ export function PaymentsTab({
       ) {
         setPaymentMethod(extracted.paymentMethod);
       }
-      if (extracted.bankRefNo) {
+      if (
+        extracted.bankRefNo &&
+        (!bankRefNo.trim() || !manualFieldEditsRef.current.bankRefNo)
+      ) {
         setBankRefNo(extracted.bankRefNo);
       }
 
       setAiScanInfo({
         status: 'verified',
+        source: 'ai',
         payerName: extracted.payerName,
         message: extracted.payerName
           ? `AI Extracted — Please Verify (Payer: ${extracted.payerName})`
@@ -788,6 +1083,9 @@ export function PaymentsTab({
             status,
             notes,
             proofImageData,
+            receiptMimeType,
+            receiptFileName,
+            receiptFileSize,
           },
           payments,
           staffEmail
@@ -810,6 +1108,9 @@ export function PaymentsTab({
             status,
             notes,
             proofImageData,
+            receiptMimeType,
+            receiptFileName,
+            receiptFileSize,
           },
           payments,
           staffEmail
@@ -837,6 +1138,9 @@ export function PaymentsTab({
             status,
             notes,
             proofImageData,
+            receiptMimeType,
+            receiptFileName,
+            receiptFileSize,
           },
           payments,
           staffEmail
@@ -858,6 +1162,8 @@ export function PaymentsTab({
   const handleOpenEdit = (p: Payment) => {
     setFormError(null);
     setAiScanInfo(null);
+    setLivePdfBlobUrl(null);
+    setModalPdfPreviewOpen(false);
     setEditingPayment(p);
     setBillingMonth(p.billingMonth);
     setPaymentType(
@@ -881,6 +1187,12 @@ export function PaymentsTab({
         : getRentRefundWaivedAmount(p) > 0
     );
     setProofImageData(p.proofImageData ?? null);
+    setReceiptMimeType(
+      p.receiptMimeType ??
+        (isPdfReceipt(p) ? 'application/pdf' : p.proofImageData ? 'image/jpeg' : null)
+    );
+    setReceiptFileName(p.receiptFileName ?? null);
+    setReceiptFileSize(p.receiptFileSize ?? null);
     setEditPhysStatus(getPhysicalReceiptStatus(p));
     setEditPhysNo(p.physicalReceiptNo || '');
   };
@@ -908,6 +1220,9 @@ export function PaymentsTab({
           status,
           notes,
           proofImageData,
+          receiptMimeType,
+          receiptFileName,
+          receiptFileSize,
           physicalReceiptStatus: editPhysStatus,
           physicalReceiptNo: editPhysNo,
         },
@@ -1411,10 +1726,18 @@ export function PaymentsTab({
                               type="button"
                               onClick={() => setViewingProofPayment(p)}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-md cursor-pointer"
-                              title="View uploaded payment proof image"
+                              title={
+                                isPdfReceipt(p)
+                                  ? 'Preview uploaded PDF receipt'
+                                  : 'View uploaded payment proof image'
+                              }
                             >
-                              <ImageIcon className="w-3 h-3" />
-                              <span>View Proof</span>
+                              {isPdfReceipt(p) ? (
+                                <FileText className="w-3 h-3 text-rose-700" />
+                              ) : (
+                                <ImageIcon className="w-3 h-3" />
+                              )}
+                              <span>{isPdfReceipt(p) ? 'View PDF' : 'View Proof'}</span>
                             </button>
                           )}
                           {!isViewer && physStatus === 'Pending Issuance' && (
@@ -1828,23 +2151,27 @@ export function PaymentsTab({
                       )}
                     </div>
 
-                    {/* AI Proof of Payment Upload & Scanner */}
+                    {/* AI / PDF Proof of Payment Upload & Scanner */}
                     <div className="lg:col-span-5">
                       <span className="block text-xs sm:text-sm font-medium text-slate-700 mb-1.5">
-                        Proof of Payment
+                        Proof of Payment (Image or PDF)
                       </span>
                       <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 sm:p-4 space-y-2.5">
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-slate-800">
                             <Sparkles className="w-3.5 h-3.5 text-blue-900 shrink-0" />
-                            <span>AI Receipt Auto-Fill</span>
+                            <span>Smart Receipt Auto-Fill</span>
                           </span>
                           <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer whitespace-nowrap shrink-0">
                             <Upload className="w-3.5 h-3.5" />
-                            <span>{proofImageData ? 'Replace Slip' : 'Upload Slip Image'}</span>
+                            <span>
+                              {proofImageData || livePdfBlobUrl
+                                ? 'Replace File'
+                                : 'Upload Image / PDF'}
+                            </span>
                             <input
                               type="file"
-                              accept="image/*"
+                              accept="image/*,application/pdf,.pdf"
                               className="sr-only"
                               disabled={scanningProof}
                               onChange={(e) => void handleProofFileSelected(e, true)}
@@ -1852,60 +2179,118 @@ export function PaymentsTab({
                           </label>
                         </div>
 
-                        {!scanningProof && !aiScanInfo && !proofImageData && (
+                        {!scanningProof && !aiScanInfo && !proofImageData && !livePdfBlobUrl && (
                           <p className="text-[11px] sm:text-xs text-slate-500">
-                            Upload a DuitNow / bank transfer slip to auto-extract amount, date, and reference number.
+                            Upload a JPG, PNG, WEBP, or PDF bank receipt (Maybank2u, CIMB, DuitNow, Bank Islam · max 5 MB) to auto-fill amount, date, and reference no.
                           </p>
                         )}
 
                         {scanningProof && (
                           <div className="flex items-center gap-2 text-xs text-blue-900 font-medium py-1">
                             <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            <span>Compressing slip &amp; extracting receipt details with AI...</span>
+                            <span>Reading receipt &amp; extracting transaction details...</span>
                           </div>
                         )}
 
                         {aiScanInfo && (
                           <div
-                            className={`p-2.5 rounded-md border text-xs ${
+                            className={`p-2.5 rounded-md border text-xs space-y-1 ${
                               aiScanInfo.status === 'verified'
                                 ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                                 : 'bg-amber-50 border-amber-200 text-amber-900'
                             }`}
                           >
-                            {aiScanInfo.message}
+                            {aiScanInfo.status === 'verified' &&
+                              aiScanInfo.source === 'pdf' && (
+                                <p className="font-semibold text-emerald-950">
+                                  Auto-filled from PDF receipt — please verify
+                                </p>
+                              )}
+                            <p>{aiScanInfo.message}</p>
                           </div>
                         )}
 
-                        {proofImageData && (
-                          <div className="flex items-center justify-between gap-3 pt-1">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <img
-                                src={proofImageData}
-                                alt="Uploaded payment proof preview"
-                                className="w-12 h-12 object-cover rounded border border-slate-200 bg-white shrink-0"
-                              />
-                              <div className="text-xs text-slate-600 min-w-0">
-                                <p className="font-medium text-slate-800">
-                                  Compressed JPEG attached
-                                </p>
-                                <p className="truncate text-slate-500">
-                                  Saved securely with ledger record
-                                </p>
+                        {(proofImageData || livePdfBlobUrl) &&
+                          (modalAttachedIsPdf ? (
+                            <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-2.5">
+                              <div className="flex items-start justify-between gap-2.5">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <div className="w-10 h-10 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 flex items-center justify-center shrink-0">
+                                    <FileText className="w-5 h-5" />
+                                  </div>
+                                  <div className="min-w-0 text-xs">
+                                    <p className="font-semibold text-slate-900 truncate">
+                                      {receiptFileName || 'Payment_Receipt.pdf'}
+                                    </p>
+                                    <p className="text-slate-500 tabular-nums">
+                                      PDF Receipt
+                                      {receiptFileSize
+                                        ? ` · ${formatFileSize(receiptFileSize)}`
+                                        : ''}
+                                    </p>
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
+                                {modalPdfBlobUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setModalPdfPreviewOpen(true)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-900 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-md cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Preview PDF</span>
+                                  </button>
+                                )}
+                                <label className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap">
+                                  <span>Replace</span>
+                                  <input
+                                    type="file"
+                                    accept="image/*,application/pdf,.pdf"
+                                    className="sr-only"
+                                    disabled={scanningProof}
+                                    onChange={(e) => void handleProofFileSelected(e, true)}
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={clearAttachedProof}
+                                  className="ml-auto text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer whitespace-nowrap"
+                                >
+                                  Remove
+                                </button>
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setProofImageData(null);
-                                setAiScanInfo(null);
-                              }}
-                              className="text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer shrink-0"
-                            >
-                              Remove
-                            </button>
-                          </div>
-                        )}
+                          ) : (
+                            <div className="flex items-center justify-between gap-3 pt-1">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {proofImageData && (
+                                  <img
+                                    src={proofImageData}
+                                    alt="Uploaded payment proof preview"
+                                    className="w-12 h-12 object-cover rounded border border-slate-200 bg-white shrink-0"
+                                  />
+                                )}
+                                <div className="text-xs text-slate-600 min-w-0">
+                                  <p className="font-medium text-slate-800 truncate">
+                                    {receiptFileName || 'Compressed JPEG attached'}
+                                  </p>
+                                  <p className="truncate text-slate-500">
+                                    {receiptFileSize
+                                      ? `${formatFileSize(receiptFileSize)} · Saved with ledger`
+                                      : 'Saved securely with ledger record'}
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={clearAttachedProof}
+                                className="text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer shrink-0"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          ))}
                       </div>
                     </div>
                   </div>
@@ -2115,7 +2500,10 @@ export function PaymentsTab({
                             max={50000}
                             step="0.01"
                             value={bulkLumpSumAmount}
-                            onChange={(e) => setBulkLumpSumAmount(e.target.value)}
+                            onChange={(e) => {
+                              manualFieldEditsRef.current.amount = true;
+                              setBulkLumpSumAmount(e.target.value);
+                            }}
                             placeholder="e.g. 750.00"
                             className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           />
@@ -2233,7 +2621,10 @@ export function PaymentsTab({
                             max={50000}
                             step="0.01"
                             value={amount}
-                            onChange={(e) => setAmount(e.target.value)}
+                            onChange={(e) => {
+                              manualFieldEditsRef.current.amount = true;
+                              setAmount(e.target.value);
+                            }}
                             className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           />
                         </div>
@@ -2320,7 +2711,10 @@ export function PaymentsTab({
                         type="date"
                         required
                         value={paymentDate}
-                        onChange={(e) => setPaymentDate(e.target.value)}
+                        onChange={(e) => {
+                          manualFieldEditsRef.current.paymentDate = true;
+                          setPaymentDate(e.target.value);
+                        }}
                         className="w-full px-3 py-2 text-xs sm:text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                       />
                     </div>
@@ -2335,7 +2729,10 @@ export function PaymentsTab({
                         type="text"
                         maxLength={64}
                         value={bankRefNo}
-                        onChange={(e) => setBankRefNo(e.target.value)}
+                        onChange={(e) => {
+                          manualFieldEditsRef.current.bankRefNo = true;
+                          setBankRefNo(e.target.value);
+                        }}
                         placeholder={
                           recordMode === 'Rent Refund'
                             ? 'e.g. PV-REFUND-202611'
@@ -2648,30 +3045,55 @@ export function PaymentsTab({
                   </div>
                 </div>
 
-                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex items-center justify-between gap-3">
-                  <span className="text-xs text-slate-600">
-                    {proofImageData ? 'Payment proof image attached' : 'No payment proof attached'}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    {proofImageData && (
-                      <button
-                        type="button"
-                        onClick={() => setProofImageData(null)}
-                        className="text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer"
-                      >
-                        Remove
-                      </button>
-                    )}
-                    <label className="px-2.5 py-1 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer whitespace-nowrap">
-                      <span>{proofImageData ? 'Replace Image' : 'Attach Image'}</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="sr-only"
-                        disabled={scanningProof}
-                        onChange={(e) => void handleProofFileSelected(e, false)}
-                      />
-                    </label>
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {modalAttachedIsPdf ? (
+                        <FileText className="w-4 h-4 text-rose-700 shrink-0" />
+                      ) : (
+                        <ImageIcon className="w-4 h-4 text-slate-500 shrink-0" />
+                      )}
+                      <span className="text-xs text-slate-700 truncate">
+                        {proofImageData || livePdfBlobUrl
+                          ? modalAttachedIsPdf
+                            ? `${receiptFileName || 'Payment_Receipt.pdf'}${receiptFileSize ? ` (${formatFileSize(receiptFileSize)})` : ''}`
+                            : receiptFileName || 'Payment proof image attached'
+                          : 'No payment proof attached'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {modalAttachedIsPdf && modalPdfBlobUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setModalPdfPreviewOpen(true)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-900 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-md cursor-pointer whitespace-nowrap"
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>Preview PDF</span>
+                        </button>
+                      )}
+                      {(proofImageData || livePdfBlobUrl) && (
+                        <button
+                          type="button"
+                          onClick={clearAttachedProof}
+                          className="text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      )}
+                      <label className="px-2.5 py-1 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer whitespace-nowrap">
+                        <span>
+                          {proofImageData || livePdfBlobUrl ? 'Replace File' : 'Attach Image / PDF'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/*,application/pdf,.pdf"
+                          className="sr-only"
+                          disabled={scanningProof}
+                          onChange={(e) => void handleProofFileSelected(e, false)}
+                        />
+                      </label>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2757,22 +3179,33 @@ export function PaymentsTab({
       {/* View Proof Lightbox Modal */}
       {viewingProofPayment && viewingProofPayment.proofImageData && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4 print:hidden">
-          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-xl border border-slate-200">
+          <div className="w-[95vw] max-w-4xl max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-xl border border-slate-200">
             <div className="shrink-0 px-4 sm:px-6 py-4 border-b border-slate-100 flex items-start justify-between gap-4">
-              <div>
-                <h2 className="font-display text-base font-semibold text-slate-900">
-                  Payment Proof · {getPaymentReceiptNo(viewingProofPayment)}
+              <div className="min-w-0">
+                <h2 className="font-display text-base font-semibold text-slate-900 flex items-center gap-2">
+                  {viewingProofIsPdf ? (
+                    <FileText className="w-4 h-4 text-rose-700 shrink-0" />
+                  ) : (
+                    <ImageIcon className="w-4 h-4 text-slate-600 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {viewingProofIsPdf ? 'PDF Receipt' : 'Payment Proof'} ·{' '}
+                    {getPaymentReceiptNo(viewingProofPayment)}
+                  </span>
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {viewingProofPayment.studentName} ({viewingProofPayment.roomId}) ·{' '}
                   {formatRM(viewingProofPayment.amount)} ·{' '}
                   {getPaymentBankRef(viewingProofPayment) || viewingProofPayment.paymentMethod}
+                  {viewingProofPayment.receiptFileName
+                    ? ` · ${viewingProofPayment.receiptFileName}`
+                    : ''}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setViewingProofPayment(null)}
-                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
                 aria-label="Close proof preview"
               >
                 <X className="w-5 h-5" />
@@ -2780,19 +3213,117 @@ export function PaymentsTab({
             </div>
 
             <div className="flex-1 overflow-y-auto min-h-0 p-4 sm:p-6">
-              <div className="bg-slate-100 rounded-lg p-3 flex items-center justify-center">
-                <img
-                  src={viewingProofPayment.proofImageData}
-                  alt={`Payment proof for ${getPaymentReceiptNo(viewingProofPayment)}`}
-                  className="max-w-full max-h-[65vh] object-contain rounded"
-                />
-              </div>
+              {viewingProofIsPdf && viewingProofPdfBlobUrl ? (
+                <div className="bg-slate-100 rounded-lg p-2 border border-slate-200">
+                  <iframe
+                    src={viewingProofPdfBlobUrl}
+                    title={`PDF receipt for ${getPaymentReceiptNo(viewingProofPayment)}`}
+                    className="w-full h-[65vh] rounded bg-white"
+                  />
+                </div>
+              ) : (
+                <div className="bg-slate-100 rounded-lg p-3 flex items-center justify-center">
+                  <img
+                    src={viewingProofPayment.proofImageData}
+                    alt={`Payment proof for ${getPaymentReceiptNo(viewingProofPayment)}`}
+                    className="max-w-full max-h-[65vh] object-contain rounded"
+                  />
+                </div>
+              )}
             </div>
 
-            <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-100 bg-slate-50/50 flex justify-end">
+            <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-100 bg-slate-50/50 flex flex-wrap items-center justify-end gap-2.5">
+              {viewingProofIsPdf && viewingProofPdfBlobUrl && (
+                <>
+                  <a
+                    href={viewingProofPdfBlobUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open PDF in New Tab</span>
+                  </a>
+                  <a
+                    href={viewingProofPdfBlobUrl}
+                    download={
+                      viewingProofPayment.receiptFileName ||
+                      `${getPaymentReceiptNo(viewingProofPayment)}.pdf`
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Open / Download PDF</span>
+                  </a>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => setViewingProofPayment(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Inline PDF Preview Modal for Record / Edit Payment */}
+      {modalPdfPreviewOpen && modalPdfBlobUrl && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-2 sm:p-4 print:hidden">
+          <div className="w-[95vw] max-w-4xl max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-2xl border border-slate-200">
+            <div className="shrink-0 px-4 sm:px-6 py-3.5 border-b border-slate-100 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileText className="w-4 h-4 text-rose-700 shrink-0" />
+                <h2 className="font-display text-sm sm:text-base font-semibold text-slate-900 truncate">
+                  {receiptFileName || 'PDF Receipt Preview'}
+                </h2>
+                {receiptFileSize && (
+                  <span className="text-xs text-slate-500 tabular-nums shrink-0">
+                    ({formatFileSize(receiptFileSize)})
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalPdfPreviewOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+                aria-label="Close PDF preview"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 p-3 sm:p-5 bg-slate-100">
+              <iframe
+                src={modalPdfBlobUrl}
+                title={receiptFileName || 'Uploaded PDF Receipt'}
+                className="w-full h-[68vh] rounded-lg border border-slate-200 bg-white"
+              />
+            </div>
+
+            <div className="shrink-0 px-4 sm:px-6 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-end gap-2.5">
+              <a
+                href={modalPdfBlobUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open in New Tab</span>
+              </a>
+              <a
+                href={modalPdfBlobUrl}
+                download={receiptFileName || 'payment-receipt.pdf'}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download PDF</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setModalPdfPreviewOpen(false)}
                 className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
               >
                 Close

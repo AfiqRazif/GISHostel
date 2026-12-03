@@ -404,7 +404,21 @@
         },
         "proofImageData": {
           "type": "string",
-          "description": "Compressed Base64 JPEG data URL of uploaded payment proof"
+          "description": "Compressed Base64 JPEG or PDF data URL of uploaded payment proof"
+        },
+        "receiptMimeType": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "MIME type of uploaded payment receipt (e.g. image/jpeg, image/png, application/pdf)"
+        },
+        "receiptFileName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Original filename of uploaded payment receipt"
+        },
+        "receiptFileSize": {
+          "type": "number",
+          "description": "Original file size in bytes of uploaded payment receipt"
         },
         "physicalReceiptStatus": {
           "type": "string",

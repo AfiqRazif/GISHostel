@@ -303,6 +303,11 @@
           "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "Official receipt number formatted GIS-YYYYMM-XXXX"
         },
+        "batchReceiptGroupId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Shared group identifier linking multi-line entries under one combined or bulk receipt"
+        },
         "studentId": {
           "type": "string",
           "minLength": 3,

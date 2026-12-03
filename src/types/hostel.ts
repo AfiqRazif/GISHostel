@@ -111,6 +111,31 @@ export const PAYMENT_TYPES: PaymentType[] = [
   'Deposit Refund',
   'Registration/Deposit',
 ];
+export type RecordPaymentMode =
+  | PaymentType
+  | 'First Registration Package'
+  | 'Bulk Arrears / Multi-Month Rent';
+export const RECORD_PAYMENT_MODES: Array<{
+  value: RecordPaymentMode;
+  label: string;
+}> = [
+  { value: 'Monthly Rent', label: 'Monthly Rent' },
+  {
+    value: 'Bulk Arrears / Multi-Month Rent',
+    label: 'Bulk Arrears / Multi-Month Rent (FIFO Auto-Split)',
+  },
+  {
+    value: 'First Registration Package',
+    label: 'First Registration Package (Deposit + Reg. Fee + 1st Month)',
+  },
+  { value: 'Deposit', label: 'Deposit' },
+  { value: 'Registration Fee', label: 'Registration Fee' },
+  { value: 'Utility/Penalty', label: 'Utility/Penalty' },
+  { value: 'Rebate / Fee Waiver', label: 'Rebate / Fee Waiver' },
+  { value: 'Rent Refund', label: 'Rent Refund' },
+  { value: 'Deposit Refund', label: 'Deposit Refund' },
+  { value: 'Registration/Deposit', label: 'Registration/Deposit (Legacy)' },
+];
 export const PAYMENT_METHODS: PaymentMethod[] = [
   'DuitNow QR',
   'Online Transfer',
@@ -234,6 +259,7 @@ export interface Student {
 export interface Payment {
   paymentId: string;
   receiptNo?: string;
+  batchReceiptGroupId?: string;
   studentId: string;
   studentName: string;
   roomId: string;
@@ -300,6 +326,7 @@ export interface ResidentBillingSummary {
   totalRentRefundWaived: number;
   totalRentCredited: number;
   outstandingBalance: number;
+  creditBalance: number;
   expectedDeposit: number;
   depositPaid: number;
   depositPending: number;
@@ -314,6 +341,49 @@ export interface ResidentBillingSummary {
   upfrontFeeNotes: string;
   hasPendingUpfrontFee: boolean;
   segments: SegmentBillingBreakdown[];
+}
+
+export type MonthlyLedgerStatus = 'Paid' | 'Partial' | 'Unpaid' | 'Credit';
+
+export interface MonthlyLedgerRow {
+  month: string; // YYYY-MM
+  roomId: string;
+  hostelLocation: ResidentHostelLocation;
+  expected: number;
+  paid: number;
+  receiptRefs: string[];
+  balance: number; // expected - paid (> 0 owed, < 0 credit)
+  status: MonthlyLedgerStatus;
+  isAdvanceMonth: boolean;
+}
+
+export interface UnpaidMonthsSummary {
+  unpaidRows: MonthlyLedgerRow[];
+  monthCount: number;
+  totalUnpaidBalance: number;
+  headline: string;
+  compactBreakdown: string;
+  spanLabel: string;
+}
+
+export type BulkAllocationTag = 'Cleared' | 'Partial' | 'Carry-Forward Credit';
+
+export interface BulkArrearsAllocationItem {
+  month: string; // YYYY-MM
+  amount: number;
+  tag: BulkAllocationTag;
+  priorExpected: number;
+  priorPaid: number;
+  remainingAfter: number;
+  isCarryForward: boolean;
+}
+
+export interface BulkArrearsAllocationResult {
+  items: BulkArrearsAllocationItem[];
+  totalAllocated: number;
+  arrearsClearedTotal: number;
+  carryForwardTotal: number;
+  totalOpenArrearsBefore: number;
 }
 
 export function resolveDepositDisposition(
@@ -925,6 +995,10 @@ export function calculateResidentBilling(
     0,
     Math.round((adjustedExpectedRent - totalRentCredited) * 100) / 100
   );
+  const creditBalance = Math.max(
+    0,
+    Math.round((totalRentCredited - adjustedExpectedRent) * 100) / 100
+  );
 
   // Separate Deposit & Hostel Registration Fee tracking (strictly isolated from Monthly Rent)
   const defaultUpfront = getDefaultUpfrontFees(occupantType);
@@ -1008,6 +1082,7 @@ export function calculateResidentBilling(
     totalRentRefundWaived,
     totalRentCredited,
     outstandingBalance,
+    creditBalance,
     expectedDeposit,
     depositPaid,
     depositPending: depositResolved.pending,

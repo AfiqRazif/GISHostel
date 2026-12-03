@@ -22,23 +22,30 @@ import {
 import {
   AssignableOccupancyMode,
   buildRoomId,
+  BulkArrearsAllocationItem,
+  BulkArrearsAllocationResult,
   calculateFirstMonthDefaults,
   calculateStudentBilling,
   DATE_REGEX,
   DepositDisposition,
   extractUsernameFromEmail,
   FIELD_LIMITS,
+  formatRM,
   generateBulkBedSlots,
   generateReceiptNumber,
   getCurrentMonthISO,
   getDefaultUpfrontFees,
   getNormalizedStayHistory,
+  getPaymentReceiptNo,
   getRentRefundWaivedAmount,
   getTodayISO,
   HostelLocation,
   ID_REGEX,
+  isRentCreditType,
   isSettledPaymentStatus,
   MONTH_REGEX,
+  MonthlyLedgerRow,
+  MonthlyLedgerStatus,
   normalizeAssignableOccupancyMode,
   normalizeStaffLoginEmail,
   OccupancyMode,
@@ -66,6 +73,7 @@ import {
   StudentStatus,
   subtractOneDayISO,
   toLegacyResidentType,
+  UnpaidMonthsSummary,
 } from '../types/hostel';
 
 export { calculateStudentBilling };
@@ -2807,6 +2815,671 @@ export async function createPayment(
     }
 
     return { receiptNo };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+const SHORT_MONTH_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+function round2(n: number): number {
+  return Math.round((n || 0) * 100) / 100;
+}
+
+export function addMonthsYM(ym: string, offset: number): string {
+  if (!MONTH_REGEX.test(ym)) return getCurrentMonthISO();
+  const [y, m] = ym.split('-').map(Number);
+  const totalMonths = y * 12 + (m - 1) + offset;
+  const ny = Math.floor(totalMonths / 12);
+  const nm = ((totalMonths % 12) + 12) % 12;
+  return `${ny}-${String(nm + 1).padStart(2, '0')}`;
+}
+
+export function formatMonthShortLabel(ym: string): string {
+  if (!MONTH_REGEX.test(ym)) return ym;
+  const [y, m] = ym.split('-').map(Number);
+  const name = SHORT_MONTH_NAMES[m - 1] || ym.slice(5, 7);
+  return `${name} ${y}`;
+}
+
+export function getStudentMonthlyLedger(
+  student: Student,
+  payments: Payment[],
+  asOfDate = getTodayISO()
+): MonthlyLedgerRow[] {
+  const billing = calculateStudentBilling(student, payments, asOfDate);
+
+  const monthMap = new Map<
+    string,
+    {
+      roomId: string;
+      hostelLocation: ResidentHostelLocation;
+      rawExpected: number;
+      isAdvanceMonth: boolean;
+    }
+  >();
+
+  for (const sb of billing.segments) {
+    const seg = sb.segment;
+    const segStartYM = seg.startDate.slice(0, 7);
+    const segFirstCharge =
+      typeof seg.firstMonthCharge === 'number'
+        ? Math.max(0, round2(seg.firstMonthCharge))
+        : calculateFirstMonthDefaults(seg.startDate, seg.effectiveMonthlyFee)
+            .firstMonthCharge;
+
+    for (const ym of sb.billedMonths) {
+      if (!MONTH_REGEX.test(ym)) continue;
+      const expectedForMonth =
+        ym === segStartYM ? segFirstCharge : seg.effectiveMonthlyFee;
+      monthMap.set(ym, {
+        roomId: seg.roomId || student.assignedRoomId || '',
+        hostelLocation:
+          seg.hostelLocation !== 'Unassigned'
+            ? seg.hostelLocation
+            : student.hostelLocation || 'Unassigned',
+        rawExpected: Math.max(0, round2(expectedForMonth)),
+        isAdvanceMonth: false,
+      });
+    }
+  }
+
+  if (monthMap.size === 0 && billing.monthsBilled > 0) {
+    const fallbackYM = DATE_REGEX.test(student.checkInDate)
+      ? student.checkInDate.slice(0, 7)
+      : asOfDate.slice(0, 7);
+    if (MONTH_REGEX.test(fallbackYM)) {
+      monthMap.set(fallbackYM, {
+        roomId: student.assignedRoomId || '',
+        hostelLocation: student.hostelLocation || 'Unassigned',
+        rawExpected: Math.max(0, round2(billing.firstMonthCharge)),
+        isAdvanceMonth: false,
+      });
+    }
+  }
+
+  const studentRentPayments = payments.filter(
+    (p) =>
+      p.studentId === student.studentId &&
+      MONTH_REGEX.test(p.billingMonth || '') &&
+      isSettledPaymentStatus(p.status) &&
+      (isRentCreditType(p.paymentType) || p.paymentType === 'Rent Refund')
+  );
+
+  for (const p of studentRentPayments) {
+    if (!monthMap.has(p.billingMonth)) {
+      monthMap.set(p.billingMonth, {
+        roomId: p.roomId || student.assignedRoomId || '',
+        hostelLocation:
+          p.hostelLocation && p.hostelLocation !== 'Unassigned'
+            ? p.hostelLocation
+            : student.hostelLocation || 'Unassigned',
+        rawExpected: 0,
+        isAdvanceMonth: true,
+      });
+    }
+  }
+
+  const sortedMonths = Array.from(monthMap.keys()).sort((a, b) =>
+    a.localeCompare(b)
+  );
+
+  return sortedMonths.map((ym) => {
+    const meta = monthMap.get(ym)!;
+    const monthCreditEntries = studentRentPayments.filter(
+      (p) => p.billingMonth === ym && isRentCreditType(p.paymentType)
+    );
+    const monthRefundEntries = studentRentPayments.filter(
+      (p) => p.billingMonth === ym && p.paymentType === 'Rent Refund'
+    );
+
+    const monthWaived = round2(
+      monthRefundEntries.reduce(
+        (sum, p) => sum + getRentRefundWaivedAmount(p),
+        0
+      )
+    );
+    const monthRefunded = round2(
+      monthRefundEntries.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+    );
+    const expected = Math.max(0, round2(meta.rawExpected - monthWaived));
+    const grossPaid = round2(
+      monthCreditEntries.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+    );
+    const paid = Math.max(0, round2(grossPaid - monthRefunded));
+    const balance = round2(expected - paid);
+
+    const refSet = new Set<string>();
+    for (const p of [...monthCreditEntries, ...monthRefundEntries]) {
+      const r = getPaymentReceiptNo(p);
+      if (r) refSet.add(r);
+    }
+
+    let status: MonthlyLedgerStatus;
+    if (paid > expected + 0.009) {
+      status = 'Credit';
+    } else if (expected <= 0.009) {
+      status = 'Paid';
+    } else if (balance <= 0.009) {
+      status = 'Paid';
+    } else if (paid > 0.009) {
+      status = 'Partial';
+    } else {
+      status = 'Unpaid';
+    }
+
+    return {
+      month: ym,
+      roomId: meta.roomId,
+      hostelLocation: meta.hostelLocation,
+      expected,
+      paid,
+      receiptRefs: Array.from(refSet),
+      balance,
+      status,
+      isAdvanceMonth: meta.isAdvanceMonth,
+    };
+  });
+}
+
+export function summarizeUnpaidMonths(
+  rows: MonthlyLedgerRow[],
+  totalOutstanding?: number
+): UnpaidMonthsSummary {
+  const unpaidRows = rows.filter((r) => r.balance > 0.009);
+  const sumBalance = round2(unpaidRows.reduce((s, r) => s + r.balance, 0));
+  const effectiveTotal =
+    typeof totalOutstanding === 'number'
+      ? Math.max(0, round2(totalOutstanding))
+      : sumBalance;
+
+  if (unpaidRows.length === 0) {
+    return {
+      unpaidRows,
+      monthCount: 0,
+      totalUnpaidBalance: effectiveTotal,
+      spanLabel: 'Settled',
+      headline:
+        effectiveTotal > 0.009
+          ? `Outstanding Balance: ${formatRM(effectiveTotal)}`
+          : 'All billed months settled (RM 0.00 outstanding)',
+      compactBreakdown: 'All settled',
+    };
+  }
+
+  if (unpaidRows.length === 1) {
+    const r = unpaidRows[0];
+    const lbl = formatMonthShortLabel(r.month);
+    return {
+      unpaidRows,
+      monthCount: 1,
+      totalUnpaidBalance: effectiveTotal,
+      spanLabel: lbl,
+      headline: `${
+        r.status === 'Partial' ? 'Partial balance' : 'Unpaid'
+      } for ${lbl} (1 month) — Total O/S: ${formatRM(effectiveTotal)}`,
+      compactBreakdown: `${lbl} (${formatRM(r.balance)}${
+        r.status === 'Partial' ? ' partial' : ''
+      })`,
+    };
+  }
+
+  let isConsecutive = true;
+  for (let i = 1; i < unpaidRows.length; i += 1) {
+    if (addMonthsYM(unpaidRows[i - 1].month, 1) !== unpaidRows[i].month) {
+      isConsecutive = false;
+      break;
+    }
+  }
+
+  const firstLbl = formatMonthShortLabel(unpaidRows[0].month);
+  const lastLbl = formatMonthShortLabel(unpaidRows[unpaidRows.length - 1].month);
+  const spanLabel = isConsecutive
+    ? `${firstLbl} to ${lastLbl}`
+    : unpaidRows.map((r) => formatMonthShortLabel(r.month)).join(', ');
+
+  const headline = isConsecutive
+    ? `Unpaid from ${firstLbl} to ${lastLbl} (${unpaidRows.length} months) — Total O/S: ${formatRM(effectiveTotal)}`
+    : `Unpaid/Partial across ${spanLabel} (${unpaidRows.length} months) — Total O/S: ${formatRM(effectiveTotal)}`;
+
+  const compactBreakdown = unpaidRows
+    .map(
+      (r) =>
+        `${formatMonthShortLabel(r.month)}: ${formatRM(r.balance)}${
+          r.status === 'Partial' ? ' (Partial)' : ''
+        }`
+    )
+    .join(', ');
+
+  return {
+    unpaidRows,
+    monthCount: unpaidRows.length,
+    totalUnpaidBalance: effectiveTotal,
+    spanLabel,
+    headline,
+    compactBreakdown,
+  };
+}
+
+export function computeBulkArrearsAllocation(
+  student: Student,
+  payments: Payment[],
+  lumpSumAmount: number,
+  startingOrCarryForwardMonth: string,
+  asOfDate = getTodayISO()
+): BulkArrearsAllocationResult {
+  const cleanCash = Math.max(0, round2(lumpSumAmount));
+  const ledger = getStudentMonthlyLedger(student, payments, asOfDate);
+  const billing = calculateStudentBilling(student, payments, asOfDate);
+
+  const openRows = ledger.filter((r) => r.balance > 0.009);
+  const totalOpenArrearsBefore = round2(
+    openRows.reduce((s, r) => s + r.balance, 0)
+  );
+
+  const items: BulkArrearsAllocationItem[] = [];
+  let remaining = cleanCash;
+  let arrearsClearedTotal = 0;
+
+  for (const row of openRows) {
+    if (remaining <= 0.009) break;
+    const alloc = round2(Math.min(remaining, row.balance));
+    if (alloc <= 0.009) continue;
+    const remainingAfter = Math.max(0, round2(row.balance - alloc));
+    items.push({
+      month: row.month,
+      amount: alloc,
+      tag: remainingAfter <= 0.009 ? 'Cleared' : 'Partial',
+      priorExpected: row.expected,
+      priorPaid: row.paid,
+      remainingAfter,
+      isCarryForward: false,
+    });
+    arrearsClearedTotal = round2(arrearsClearedTotal + alloc);
+    remaining = round2(remaining - alloc);
+  }
+
+  if (remaining > 0.009) {
+    const billedOnly = ledger.filter((r) => !r.isAdvanceMonth);
+    const latestBilledYM =
+      billedOnly.length > 0
+        ? billedOnly[billedOnly.length - 1].month
+        : asOfDate.slice(0, 7);
+    const safeStartYM = MONTH_REGEX.test(startingOrCarryForwardMonth)
+      ? startingOrCarryForwardMonth
+      : getCurrentMonthISO();
+
+    let cursorYM =
+      safeStartYM > latestBilledYM
+        ? safeStartYM
+        : addMonthsYM(
+            latestBilledYM > safeStartYM ? latestBilledYM : safeStartYM,
+            1
+          );
+
+    const existingPaidByMonth = new Map<string, number>();
+    for (const r of ledger) {
+      existingPaidByMonth.set(r.month, r.paid);
+    }
+
+    const monthlyCapacity =
+      billing.effectiveMonthlyFee > 0.009
+        ? billing.effectiveMonthlyFee
+        : billing.standardRoomRate > 0.009
+          ? billing.standardRoomRate
+          : 0;
+
+    let guard = 0;
+    while (remaining > 0.009 && guard < 24) {
+      if (monthlyCapacity <= 0.009 || guard === 23) {
+        const priorPaid = existingPaidByMonth.get(cursorYM) ?? 0;
+        items.push({
+          month: cursorYM,
+          amount: round2(remaining),
+          tag: 'Carry-Forward Credit',
+          priorExpected: 0,
+          priorPaid,
+          remainingAfter: 0,
+          isCarryForward: true,
+        });
+        remaining = 0;
+        break;
+      }
+
+      const priorPaid = existingPaidByMonth.get(cursorYM) ?? 0;
+      const capacityLeft = Math.max(0, round2(monthlyCapacity - priorPaid));
+      if (capacityLeft <= 0.009) {
+        cursorYM = addMonthsYM(cursorYM, 1);
+        guard += 1;
+        continue;
+      }
+
+      const alloc =
+        remaining > capacityLeft ? round2(capacityLeft) : round2(remaining);
+      items.push({
+        month: cursorYM,
+        amount: alloc,
+        tag: 'Carry-Forward Credit',
+        priorExpected: 0,
+        priorPaid,
+        remainingAfter: 0,
+        isCarryForward: true,
+      });
+      remaining = round2(remaining - alloc);
+      cursorYM = addMonthsYM(cursorYM, 1);
+      guard += 1;
+    }
+  }
+
+  const totalAllocated = round2(items.reduce((s, i) => s + i.amount, 0));
+  const carryForwardTotal = round2(
+    items.filter((i) => i.isCarryForward).reduce((s, i) => s + i.amount, 0)
+  );
+
+  return {
+    items,
+    totalAllocated,
+    arrearsClearedTotal,
+    carryForwardTotal,
+    totalOpenArrearsBefore,
+  };
+}
+
+export interface CreateFirstRegistrationPackageInput {
+  student: Student;
+  billingMonth: string;
+  depositAmount: number;
+  registrationFeeAmount: number;
+  firstMonthRentAmount: number;
+  paymentMethod: PaymentMethod;
+  bankRefNo: string;
+  paymentDate: string;
+  status: PaymentStatus;
+  notes: string;
+  proofImageData?: string | null;
+  physicalReceiptStatus?: PhysicalReceiptStatus;
+  physicalReceiptNo?: string;
+}
+
+export async function createFirstRegistrationPackagePayment(
+  input: CreateFirstRegistrationPackageInput,
+  existingPayments: Payment[],
+  staffEmail: string
+): Promise<{
+  receiptNo: string;
+  batchReceiptGroupId: string;
+  createdCount: number;
+  totalAmount: number;
+}> {
+  const email = assertStaffEmail(staffEmail);
+  if (!MONTH_REGEX.test(input.billingMonth)) {
+    throw new Error('Billing Month must be in YYYY-MM format.');
+  }
+  if (!DATE_REGEX.test(input.paymentDate)) {
+    throw new Error('Payment Date must be in YYYY-MM-DD format.');
+  }
+
+  const depAmt = clampNumber(
+    input.depositAmount,
+    FIELD_LIMITS.amount.min,
+    FIELD_LIMITS.amount.max
+  );
+  const regAmt = clampNumber(
+    input.registrationFeeAmount,
+    FIELD_LIMITS.amount.min,
+    FIELD_LIMITS.amount.max
+  );
+  const rentAmt = clampNumber(
+    input.firstMonthRentAmount,
+    FIELD_LIMITS.amount.min,
+    FIELD_LIMITS.amount.max
+  );
+
+  const components: Array<{ paymentType: PaymentType; amount: number; label: string }> =
+    [];
+  if (depAmt > 0.009) {
+    components.push({
+      paymentType: 'Deposit',
+      amount: depAmt,
+      label: 'Security Deposit',
+    });
+  }
+  if (regAmt > 0.009) {
+    components.push({
+      paymentType: 'Registration Fee',
+      amount: regAmt,
+      label: 'Hostel Registration Fee',
+    });
+  }
+  if (rentAmt > 0.009) {
+    components.push({
+      paymentType: 'Monthly Rent',
+      amount: rentAmt,
+      label: `First Month Rent (${input.billingMonth})`,
+    });
+  }
+
+  if (components.length === 0) {
+    throw new Error(
+      'Enter at least one non-zero amount for Deposit, Registration Fee, or First Month Rent.'
+    );
+  }
+
+  const stamp = Date.now().toString(36).toUpperCase();
+  const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
+  const ym = input.billingMonth.replace('-', '');
+  const receiptNo = generateReceiptNumber(input.billingMonth, existingPayments);
+  const batchReceiptGroupId = `GRP-PKG-${ym}-${stamp}${rand}`.slice(0, 64);
+  const bankRefNo = input.bankRefNo.trim().slice(0, FIELD_LIMITS.bankRefNo.max);
+  const physStatus: PhysicalReceiptStatus =
+    input.physicalReceiptStatus === 'Issued' ? 'Issued' : 'Pending Issuance';
+  const physNo = (input.physicalReceiptNo || '').trim().slice(0, 64);
+  const baseNotes = input.notes.trim();
+
+  const batch = writeBatch(db);
+  components.forEach((comp, idx) => {
+    const paymentId = `PAY-${ym}-${stamp}${rand}-P${idx + 1}`.slice(
+      0,
+      FIELD_LIMITS.paymentId.max
+    );
+    const entryNotes = baseNotes
+      ? `${baseNotes} · First Reg. Package (${comp.label})`.slice(
+          0,
+          FIELD_LIMITS.notes.max
+        )
+      : `First Registration Package (${comp.label})`.slice(
+          0,
+          FIELD_LIMITS.notes.max
+        );
+
+    batch.set(doc(db, 'payments', paymentId), {
+      paymentId,
+      receiptNo,
+      batchReceiptGroupId,
+      studentId: input.student.studentId,
+      studentName: input.student.fullName.slice(0, FIELD_LIMITS.fullName.max),
+      roomId: input.student.assignedRoomId,
+      hostelLocation: input.student.hostelLocation,
+      billingMonth: input.billingMonth,
+      paymentType: comp.paymentType,
+      amount: comp.amount,
+      waivedAmount: 0,
+      applyLeniencyWaiver: false,
+      paymentMethod: input.paymentMethod,
+      bankRefNo,
+      referenceNo: bankRefNo,
+      paymentDate: input.paymentDate,
+      status: input.status,
+      notes: entryNotes,
+      proofImageData: idx === 0 ? input.proofImageData || null : null,
+      physicalReceiptStatus: physStatus,
+      physicalReceiptNo: physNo,
+      receiptIssuedBy: physStatus === 'Issued' ? email : null,
+      receiptIssuedAt: physStatus === 'Issued' ? serverTimestamp() : null,
+      recordedBy: email,
+      recordedAt: serverTimestamp(),
+      updatedBy: email,
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  const path = `payments/${batchReceiptGroupId}`;
+  try {
+    await batch.commit();
+    if (depAmt > 0.009 || regAmt > 0.009) {
+      await syncStudentUpfrontFeeTotals(input.student.studentId, email, {
+        forceSyncDeposit: depAmt > 0.009,
+        forceSyncRegFee: regAmt > 0.009,
+      });
+    }
+    return {
+      receiptNo,
+      batchReceiptGroupId,
+      createdCount: components.length,
+      totalAmount: round2(depAmt + regAmt + rentAmt),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export interface CreateBulkArrearsPaymentInput {
+  student: Student;
+  lumpSumAmount: number;
+  startingMonth: string;
+  customReceiptNo?: string;
+  paymentMethod: PaymentMethod;
+  bankRefNo: string;
+  paymentDate: string;
+  status: PaymentStatus;
+  notes: string;
+  proofImageData?: string | null;
+  physicalReceiptStatus?: PhysicalReceiptStatus;
+  physicalReceiptNo?: string;
+}
+
+export async function createBulkArrearsPayment(
+  input: CreateBulkArrearsPaymentInput,
+  existingPayments: Payment[],
+  staffEmail: string
+): Promise<{
+  receiptNo: string;
+  batchReceiptGroupId: string;
+  items: BulkArrearsAllocationItem[];
+  totalAmount: number;
+}> {
+  const email = assertStaffEmail(staffEmail);
+  if (!MONTH_REGEX.test(input.startingMonth)) {
+    throw new Error('Starting / Carry-Forward Month must be in YYYY-MM format.');
+  }
+  if (!DATE_REGEX.test(input.paymentDate)) {
+    throw new Error('Payment Date must be in YYYY-MM-DD format.');
+  }
+
+  const cleanTotal = clampNumber(
+    input.lumpSumAmount,
+    FIELD_LIMITS.amount.min,
+    FIELD_LIMITS.amount.max
+  );
+  if (cleanTotal <= 0.009) {
+    throw new Error('Please enter a Lump-Sum Amount greater than RM 0.00.');
+  }
+
+  const allocation = computeBulkArrearsAllocation(
+    input.student,
+    existingPayments,
+    cleanTotal,
+    input.startingMonth
+  );
+  if (allocation.items.length === 0) {
+    throw new Error('Unable to allocate lump-sum amount across billing months.');
+  }
+
+  const rawCustomReceipt = (input.customReceiptNo || '')
+    .trim()
+    .replace(/\s+/g, '-')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, FIELD_LIMITS.receiptNo.max);
+  const receiptNo =
+    rawCustomReceipt.length >= FIELD_LIMITS.receiptNo.min
+      ? rawCustomReceipt
+      : generateReceiptNumber(input.startingMonth, existingPayments);
+
+  const stamp = Date.now().toString(36).toUpperCase();
+  const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
+  const ym = input.startingMonth.replace('-', '');
+  const batchReceiptGroupId = `GRP-BLK-${ym}-${stamp}${rand}`.slice(0, 64);
+  const bankRefNo = input.bankRefNo.trim().slice(0, FIELD_LIMITS.bankRefNo.max);
+  const physStatus: PhysicalReceiptStatus =
+    input.physicalReceiptStatus === 'Issued' ? 'Issued' : 'Pending Issuance';
+  const physNo = (input.physicalReceiptNo || '').trim().slice(0, 64);
+  const baseNotes = input.notes.trim();
+
+  const batch = writeBatch(db);
+  allocation.items.forEach((item, idx) => {
+    const itemYm = item.month.replace('-', '');
+    const paymentId = `PAY-${itemYm}-${stamp}${rand}-B${idx + 1}`.slice(
+      0,
+      FIELD_LIMITS.paymentId.max
+    );
+    const autoNote = `Bulk Rent Split (${item.tag} · Total ${formatRM(cleanTotal)})`;
+    const entryNotes = baseNotes
+      ? `${baseNotes} · ${item.tag}`.slice(0, FIELD_LIMITS.notes.max)
+      : autoNote.slice(0, FIELD_LIMITS.notes.max);
+
+    batch.set(doc(db, 'payments', paymentId), {
+      paymentId,
+      receiptNo,
+      batchReceiptGroupId,
+      studentId: input.student.studentId,
+      studentName: input.student.fullName.slice(0, FIELD_LIMITS.fullName.max),
+      roomId: input.student.assignedRoomId,
+      hostelLocation: input.student.hostelLocation,
+      billingMonth: item.month,
+      paymentType: 'Monthly Rent' as PaymentType,
+      amount: item.amount,
+      waivedAmount: 0,
+      applyLeniencyWaiver: false,
+      paymentMethod: input.paymentMethod,
+      bankRefNo,
+      referenceNo: bankRefNo,
+      paymentDate: input.paymentDate,
+      status: input.status,
+      notes: entryNotes,
+      proofImageData: idx === 0 ? input.proofImageData || null : null,
+      physicalReceiptStatus: physStatus,
+      physicalReceiptNo: physNo,
+      receiptIssuedBy: physStatus === 'Issued' ? email : null,
+      receiptIssuedAt: physStatus === 'Issued' ? serverTimestamp() : null,
+      recordedBy: email,
+      recordedAt: serverTimestamp(),
+      updatedBy: email,
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  const path = `payments/${batchReceiptGroupId}`;
+  try {
+    await batch.commit();
+    return {
+      receiptNo,
+      batchReceiptGroupId,
+      items: allocation.items,
+      totalAmount: allocation.totalAllocated,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }

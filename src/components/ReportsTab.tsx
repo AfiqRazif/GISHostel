@@ -33,6 +33,10 @@ import {
   StudentStatus,
   UpfrontFeeStatus,
 } from '../types/hostel';
+import {
+  getStudentMonthlyLedger,
+  summarizeUnpaidMonths,
+} from '../lib/hostelService';
 
 interface ReportsTabProps {
   rooms: Room[];
@@ -120,6 +124,8 @@ interface DefaulterRow {
   totalExpected: number;
   totalPaid: number;
   lastPaymentDate: string | null;
+  unpaidMonthsSpan: string;
+  unpaidMonthsBreakdown: string;
   outstandingBalance: number;
 }
 
@@ -781,6 +787,12 @@ export function ReportsTab({
         severity = 'High';
       }
 
+      const monthlyLedger = getStudentMonthlyLedger(student, payments);
+      const unpaidSummary = summarizeUnpaidMonths(
+        monthlyLedger,
+        billing.outstandingBalance
+      );
+
       list.push({
         student,
         severity,
@@ -791,6 +803,8 @@ export function ReportsTab({
         totalExpected: billing.totalExpectedRent,
         totalPaid: billing.totalRentCredited,
         lastPaymentDate,
+        unpaidMonthsSpan: unpaidSummary.spanLabel,
+        unpaidMonthsBreakdown: unpaidSummary.compactBreakdown,
         outstandingBalance: billing.outstandingBalance,
       });
     }
@@ -1184,6 +1198,7 @@ export function ReportsTab({
       Status: r.student.status,
       'Current / Last Unit': r.currentOrLastUnit,
       'Hostel Location': r.hostelLocation,
+      'Unpaid / Partial Months': r.unpaidMonthsBreakdown,
       'Monthly Rate (RM)': r.monthlyRate,
       'Total Expected (RM)': r.totalExpected,
       'Total Paid (RM)': r.totalPaid,
@@ -1203,6 +1218,7 @@ export function ReportsTab({
       { wch: 14 },
       { wch: 18 },
       { wch: 24 },
+      { wch: 38 },
       { wch: 16 },
       { wch: 18 },
       { wch: 16 },
@@ -2280,6 +2296,9 @@ export function ReportsTab({
                       <th className="px-3 py-3 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
                         Unit
                       </th>
+                      <th className="px-3 py-3 font-semibold whitespace-nowrap print:px-1.5 print:py-1 print:whitespace-normal">
+                        Unpaid / Partial Months
+                      </th>
                       <th className="px-3 py-3 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
                         Monthly Rate
                       </th>
@@ -2366,6 +2385,11 @@ export function ReportsTab({
                                 : row.hostelLocation}
                             </div>
                           </td>
+                          <td className="px-3 py-2.5 max-w-[240px] print:px-1.5 print:py-1 print:max-w-[160px] print:whitespace-normal">
+                            <div className="text-[11px] font-medium text-slate-800 print:text-[9px] print:leading-tight">
+                              {row.unpaidMonthsBreakdown}
+                            </div>
+                          </td>
                           <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap print:px-1.5 print:py-1">
                             {formatRM(row.monthlyRate)}
                           </td>
@@ -2398,7 +2422,7 @@ export function ReportsTab({
                   <tfoot>
                     <tr className="bg-slate-50 border-t-2 border-slate-300 font-semibold text-slate-900 print:bg-slate-100">
                       <td
-                        colSpan={7}
+                        colSpan={8}
                         className="px-3 py-2.5 text-right uppercase text-xs print:text-[10px] print:px-1.5 print:py-1"
                       >
                         Totals ({defaulterStats.totalCount} resident

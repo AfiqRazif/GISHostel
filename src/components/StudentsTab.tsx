@@ -4,7 +4,10 @@ import {
   BedDouble,
   Building2,
   CalendarCheck2,
+  Check,
   CheckCircle2,
+  Copy,
+  Eye,
   FileSpreadsheet,
   FileText,
   LogOut,
@@ -69,9 +72,12 @@ import {
   batchCreatePastPayments,
   createPayment,
   deletePayment,
+  formatMonthShortLabel,
+  getStudentMonthlyLedger,
   getUnitAvailabilityForRoom,
   registerStudent,
   saveStudentStayHistory,
+  summarizeUnpaidMonths,
   transferStudentRoom,
   updatePayment,
   updateStudentRecord,
@@ -91,6 +97,7 @@ interface StudentsTabProps {
   students: Student[];
   rooms: Room[];
   payments: Payment[];
+  staffName?: string;
   staffEmail: string;
   staffRole: StaffRole;
   loading: boolean;
@@ -100,6 +107,7 @@ export function StudentsTab({
   students,
   rooms,
   payments,
+  staffName,
   staffEmail,
   staffRole,
   loading,
@@ -271,6 +279,8 @@ export function StudentsTab({
   );
   const [settleBalanceConfirmOpen, setSettleBalanceConfirmOpen] =
     useState(false);
+  const [whatsAppCopied, setWhatsAppCopied] = useState(false);
+  const [previewDemandNotice, setPreviewDemandNotice] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -375,6 +385,121 @@ export function StudentsTab({
       (p) => p.paymentType === stmtLedgerTypeFilter
     );
   }, [statementPayments, stmtLedgerTypeFilter]);
+
+  const statementMonthlyLedger = useMemo(() => {
+    if (!liveStatementStudent) return [];
+    return getStudentMonthlyLedger(liveStatementStudent, payments);
+  }, [liveStatementStudent, payments]);
+
+  const statementUnpaidSummary = useMemo(() => {
+    if (!statementBilling) return null;
+    return summarizeUnpaidMonths(
+      statementMonthlyLedger,
+      statementBilling.outstandingBalance
+    );
+  }, [statementMonthlyLedger, statementBilling]);
+
+  const handleCopyWhatsAppReminder = async () => {
+    if (!liveStatementStudent || !statementBilling || !statementUnpaidSummary) {
+      return;
+    }
+    const unitLabel = liveStatementStudent.assignedRoomId || 'Room Unassigned';
+    const hostelLabel = liveStatementStudent.hostelLocation || 'Unassigned';
+    const lines: string[] = [
+      '*GLOBAL INSTITUTE OF STUDIES (GIS) NILAI*',
+      '*Hostel Rental Statement & Payment Reminder*',
+      '',
+      `Resident: *${liveStatementStudent.fullName}* (${liveStatementStudent.studentId})`,
+      `Unit: ${unitLabel} (${hostelLabel})`,
+      `Status: ${liveStatementStudent.status}`,
+      '',
+      `Summary: ${statementUnpaidSummary.headline}`,
+    ];
+
+    if (statementUnpaidSummary.unpaidRows.length > 0) {
+      lines.push('', '*Itemized Unpaid / Partial Months:*');
+      for (const row of statementUnpaidSummary.unpaidRows) {
+        lines.push(
+          `• ${formatMonthShortLabel(row.month)} (${row.month}): ${formatRM(row.balance)} [${row.status}]`
+        );
+      }
+    }
+
+    lines.push(
+      '',
+      `Monthly Rental Outstanding: *${formatRM(statementBilling.outstandingBalance)}*`
+    );
+
+    if (statementBilling.creditBalance > 0.009) {
+      lines.push(
+        `Advance Rent Credit Available: ${formatRM(statementBilling.creditBalance)}`
+      );
+    }
+
+    if (statementBilling.depositPending > 0.009) {
+      lines.push(
+        `Pending Security Deposit: ${formatRM(statementBilling.depositPending)}`
+      );
+    }
+    if (statementBilling.registrationFeePending > 0.009) {
+      lines.push(
+        `Pending Registration Fee: ${formatRM(statementBilling.registrationFeePending)}`
+      );
+    }
+
+    const totalCombinedDue =
+      Math.round(
+        (statementBilling.outstandingBalance +
+          statementBilling.depositPending +
+          statementBilling.registrationFeePending) *
+          100
+      ) / 100;
+
+    if (
+      statementBilling.depositPending > 0.009 ||
+      statementBilling.registrationFeePending > 0.009
+    ) {
+      lines.push(`*Total Combined Amount Due: ${formatRM(totalCombinedDue)}*`);
+    }
+
+    lines.push(
+      '',
+      'Kindly arrange settlement via DuitNow QR or Bank Transfer and send your receipt slip with your Name & Student ID to GIS Nilai Hostel Administration.',
+      `Generated: ${getTodayISO()}`
+    );
+
+    const text = lines.join('\n');
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setWhatsAppCopied(true);
+      window.setTimeout(() => setWhatsAppCopied(false), 2500);
+    }
+  };
 
   const transferVacantChoices = useMemo(() => {
     if (!transferStudent) return vacantRooms;
@@ -2350,17 +2475,19 @@ export function StudentsTab({
                               onClick={() => {
                                 setEditingStmtUpfront(false);
                                 setStmtLedgerTypeFilter('All');
+                                setWhatsAppCopied(false);
+                                setPreviewDemandNotice(false);
                                 setStatementStudent(st);
                               }}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
                               title={
                                 isViewer
-                                  ? 'View stay history and resident statement (Read-Only)'
-                                  : 'View & edit stay history, statement, and past payments'
+                                  ? 'View stay history, monthly ledger, and demand statement (Read-Only)'
+                                  : 'View statement, month-by-month ledger, WhatsApp breakdown, and demand notice'
                               }
                             >
                               <FileText className="w-3 h-3" />
-                              <span>View Statement</span>
+                              <span>Statement / Demand</span>
                             </button>
                             {!isViewer &&
                               st.status === 'Active' &&
@@ -4517,9 +4644,10 @@ export function StudentsTab({
       {/* View Statement / Profile Modal (Editable Room & Tenancy History + Inline Payment Ledger) */}
       {liveStatementStudent && statementBilling && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4 print:static print:bg-white print:p-0 print:block">
+          <style media="print">{`@page { size: A4 portrait; margin: 12mm; }`}</style>
           <div className="w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-xl border border-slate-200 print:max-h-none print:overflow-visible print:shadow-none print:border-0 print:rounded-none print:max-w-none">
-            {/* Pinned Header */}
-            <div className="shrink-0 px-4 sm:px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4 print:px-4">
+            {/* Pinned Header (hidden on print — formal Demand Notice header prints cleanly instead) */}
+            <div className="shrink-0 px-4 sm:px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4 print:hidden">
               <div className="flex items-start gap-3">
                 <div className="w-10 h-10 rounded-lg bg-blue-900 text-white flex items-center justify-center shrink-0">
                   <Building2 className="w-5 h-5" />
@@ -4549,14 +4677,49 @@ export function StudentsTab({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 print:hidden shrink-0">
+              <div className="flex flex-wrap items-center justify-end gap-2 print:hidden shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyWhatsAppReminder()}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer whitespace-nowrap transition-colors ${
+                    whatsAppCopied
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {whatsAppCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Copied!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy WhatsApp Reminder</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDemandNotice((prev) => !prev)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer whitespace-nowrap ${
+                    previewDemandNotice
+                      ? 'bg-blue-50 text-blue-900 border-blue-200'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>
+                    {previewDemandNotice ? 'Interactive View' : 'Preview Demand Letter'}
+                  </span>
+                </button>
                 <button
                   type="button"
                   onClick={() => window.print()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg cursor-pointer whitespace-nowrap"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  <span>Print Statement</span>
+                  <span>Print Demand Notice / Statement</span>
                 </button>
                 <button
                   type="button"
@@ -4570,7 +4733,9 @@ export function StudentsTab({
             </div>
 
             {/* Scrollable Body */}
-            <div className="flex-1 overflow-y-auto min-h-0 p-4 sm:p-6 space-y-6 print:overflow-visible print:p-4">
+            <div className="flex-1 overflow-y-auto min-h-0 p-4 sm:p-6 space-y-6 print:overflow-visible print:p-0">
+              {/* Interactive Modal Content (hidden when printing or previewing Demand Letter) */}
+              <div className={previewDemandNotice ? 'hidden print:hidden' : 'space-y-6 print:hidden'}>
               {feedbackBanner && (
                 <div className="bg-blue-50 border border-blue-200 text-blue-900 rounded-lg px-3.5 py-2 text-xs font-medium flex items-center justify-between gap-3 print:hidden">
                   <span>{feedbackBanner}</span>
@@ -4582,6 +4747,36 @@ export function StudentsTab({
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
+                </div>
+              )}
+
+              {/* Highlighted Unpaid & Incomplete Months Summary Banner */}
+              {statementUnpaidSummary && (
+                <div
+                  className={`rounded-lg border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                    statementUnpaidSummary.monthCount > 0
+                      ? 'bg-red-50/70 border-red-200 text-red-900'
+                      : 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                  }`}
+                >
+                  <div className="space-y-0.5">
+                    <p className="font-semibold">
+                      {statementUnpaidSummary.headline}
+                    </p>
+                    {statementUnpaidSummary.monthCount > 0 && (
+                      <p className="text-[11px] opacity-90">
+                        Breakdown: {statementUnpaidSummary.compactBreakdown}
+                      </p>
+                    )}
+                    {statementBilling.creditBalance > 0.009 && (
+                      <p className="text-[11px] font-medium text-blue-900">
+                        Advance Rent Credit Available: {formatRM(statementBilling.creditBalance)}
+                      </p>
+                    )}
+                  </div>
+                  <span className="font-mono text-xs font-bold tabular-nums shrink-0">
+                    Rent O/S: {formatRM(statementBilling.outstandingBalance)}
+                  </span>
                 </div>
               )}
 
@@ -4617,7 +4812,9 @@ export function StudentsTab({
                   <p className="text-xs text-slate-500 mt-0.5">
                     {statementBilling.totalRentRefunded > 0.009
                       ? `Net of ${formatRM(statementBilling.totalRentRefunded)} refunded`
-                      : 'Rent & waivers only'}
+                      : statementBilling.creditBalance > 0.009
+                        ? `Incl. ${formatRM(statementBilling.creditBalance)} advance credit`
+                        : 'Rent & waivers only'}
                   </p>
                 </div>
                 <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
@@ -4953,6 +5150,124 @@ export function StudentsTab({
                       </button>
                     </div>
                   </form>
+                )}
+              </div>
+
+              {/* Month-by-Month Rental Ledger */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div>
+                    <h3 className="font-display text-sm font-semibold text-slate-900">
+                      Month-by-Month Rental Ledger
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Chronological monthly charges vs. settled payments and waivers
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono text-slate-600 tabular-nums">
+                    {statementMonthlyLedger.length}{' '}
+                    {statementMonthlyLedger.length === 1 ? 'month' : 'months'}
+                  </span>
+                </div>
+
+                {statementMonthlyLedger.length === 0 ? (
+                  <div className="p-6 text-center bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-500">
+                    No monthly rental billing periods generated yet.
+                  </div>
+                ) : (
+                  <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                          <th className="py-2.5 px-3">Month</th>
+                          <th className="py-2.5 px-3">Unit</th>
+                          <th className="py-2.5 px-3 text-right">Expected (RM)</th>
+                          <th className="py-2.5 px-3 text-right">Paid (RM)</th>
+                          <th className="py-2.5 px-3">Receipt Ref(s)</th>
+                          <th className="py-2.5 px-3 text-right">Balance O/S (RM)</th>
+                          <th className="py-2.5 px-3">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {statementMonthlyLedger.map((row) => (
+                          <tr key={row.month} className="hover:bg-slate-50/70">
+                            <td className="py-2 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                              {formatMonthShortLabel(row.month)}{' '}
+                              <span className="text-slate-400 font-normal">
+                                ({row.month})
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
+                              {row.roomId || 'Unassigned'}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                              {formatRM(row.expected)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums text-emerald-700 font-medium whitespace-nowrap">
+                              {formatRM(row.paid)}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-[11px] text-slate-600">
+                              {row.receiptRefs.length > 0
+                                ? row.receiptRefs.join(', ')
+                                : '—'}
+                            </td>
+                            <td
+                              className={`py-2 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                                row.balance > 0.009
+                                  ? 'text-red-700'
+                                  : row.balance < -0.009
+                                    ? 'text-blue-900'
+                                    : 'text-slate-600'
+                              }`}
+                            >
+                              {row.balance < -0.009
+                                ? `+${formatRM(Math.abs(row.balance))} Cr`
+                                : formatRM(row.balance)}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 text-[11px] font-semibold rounded border ${
+                                  row.status === 'Paid'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : row.status === 'Partial'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : row.status === 'Credit'
+                                        ? 'bg-blue-50 text-blue-900 border-blue-200'
+                                        : 'bg-red-50 text-red-700 border-red-200'
+                                }`}
+                              >
+                                {row.status}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="bg-slate-50 border-t border-slate-200 font-semibold text-slate-900">
+                          <td colSpan={2} className="py-2.5 px-3 text-right uppercase text-[11px]">
+                            Ledger Totals
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                            {formatRM(statementBilling.totalExpectedRent)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">
+                            {formatRM(statementBilling.totalRentCredited)}
+                          </td>
+                          <td className="py-2.5 px-3" />
+                          <td
+                            className={`py-2.5 px-3 text-right font-mono tabular-nums ${
+                              statementBilling.outstandingBalance > 0.009
+                                ? 'text-red-700'
+                                : 'text-emerald-700'
+                            }`}
+                          >
+                            {formatRM(statementBilling.outstandingBalance)}
+                          </td>
+                          <td className="py-2.5 px-3" />
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
                 )}
               </div>
 
@@ -5323,10 +5638,292 @@ export function StudentsTab({
                   </div>
                 )}
               </div>
+              </div>
+
+              {/* Formal A4 Portrait Demand Notice / Official Statement Sheet (Printed & Optional Preview) */}
+              {(() => {
+                const todayISO = getTodayISO();
+                const demandRows =
+                  statementUnpaidSummary &&
+                  statementUnpaidSummary.unpaidRows.length > 0
+                    ? statementUnpaidSummary.unpaidRows
+                    : statementMonthlyLedger;
+                const showingOnlyUnpaid =
+                  Boolean(
+                    statementUnpaidSummary &&
+                      statementUnpaidSummary.unpaidRows.length > 0
+                  );
+                const totalCombinedDue =
+                  Math.round(
+                    (statementBilling.outstandingBalance +
+                      statementBilling.depositPending +
+                      statementBilling.registrationFeePending) *
+                      100
+                  ) / 100;
+
+                return (
+                  <div
+                    className={`${
+                      previewDemandNotice
+                        ? 'block bg-white border border-slate-200 rounded-lg p-6'
+                        : 'hidden print:block'
+                    } text-slate-900 space-y-5 text-xs`}
+                  >
+                    {/* Official Letterhead */}
+                    <div className="flex items-start justify-between gap-4 border-b-2 border-slate-900 pb-3.5">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-lg bg-blue-900 text-white flex items-center justify-center shrink-0">
+                          <Building2 className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <h2 className="font-display text-base font-bold tracking-tight text-slate-900 uppercase">
+                            GLOBAL INSTITUTE OF STUDIES (GIS) NILAI
+                          </h2>
+                          <p className="text-[11px] text-slate-600">
+                            Hostel Management &amp; Student Finance Office · Nilai, Negeri Sembilan
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            Properties: Apartment Desa Jati 2 · Nilai Square (NSQ)
+                          </p>
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-blue-900">
+                          Notice Ref: GIS-DEM-{liveStatementStudent.studentId}
+                        </p>
+                        <p className="font-mono text-[11px] text-slate-600 mt-0.5">
+                          Date of Issue: {todayISO}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Title */}
+                    <div className="text-center border border-slate-300 bg-slate-50 py-2 px-3 rounded">
+                      <h3 className="font-display text-sm font-bold tracking-wide uppercase text-slate-900">
+                        NOTICE OF OUTSTANDING HOSTEL RENTAL &amp; STATEMENT OF ACCOUNT
+                      </h3>
+                    </div>
+
+                    {/* Addressee Block */}
+                    <div className="grid grid-cols-2 gap-4 border border-slate-200 rounded p-3.5">
+                      <div className="space-y-1">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          Addressed To Resident
+                        </p>
+                        <p className="text-sm font-bold text-slate-900">
+                          {liveStatementStudent.fullName}
+                        </p>
+                        <p className="font-mono text-slate-700">
+                          Student ID: {liveStatementStudent.studentId}
+                          {liveStatementStudent.icNumber
+                            ? ` · IC / Passport: ${liveStatementStudent.icNumber}`
+                            : ''}
+                        </p>
+                        <p className="text-slate-700">
+                          Contact Phone:{' '}
+                          <span className="font-mono">
+                            {liveStatementStudent.phone || '—'}
+                          </span>
+                        </p>
+                      </div>
+                      <div className="space-y-1 text-right">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          Tenancy &amp; Unit Details
+                        </p>
+                        <p className="font-mono font-semibold text-slate-900">
+                          Unit / Bed: {liveStatementStudent.assignedRoomId || 'Room Unassigned'}
+                        </p>
+                        <p className="text-slate-700">
+                          Hostel: {liveStatementStudent.hostelLocation || 'Unassigned'}
+                        </p>
+                        <p className="text-slate-700 font-mono">
+                          Status: {liveStatementStudent.status} · Check-In:{' '}
+                          {liveStatementStudent.checkInDate}
+                          {liveStatementStudent.checkOutDate
+                            ? ` · Out: ${liveStatementStudent.checkOutDate}`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Highlighted Summary Banner */}
+                    {statementUnpaidSummary && (
+                      <div className="border border-slate-300 bg-slate-50 rounded px-3.5 py-2.5 flex items-center justify-between gap-3">
+                        <div>
+                          <p className="font-bold text-slate-900">
+                            {statementUnpaidSummary.headline}
+                          </p>
+                          <p className="text-[11px] text-slate-600 mt-0.5 tabular-nums">
+                            Total Billed ({statementBilling.monthsBilled} mo):{' '}
+                            {formatRM(statementBilling.totalExpectedRent)} · Total Paid / Credited:{' '}
+                            {formatRM(statementBilling.totalRentCredited)}
+                            {statementBilling.creditBalance > 0.009
+                              ? ` · Advance Credit: ${formatRM(statementBilling.creditBalance)}`
+                              : ''}
+                          </p>
+                        </div>
+                        <span className="font-mono text-sm font-bold text-slate-900 tabular-nums shrink-0">
+                          {formatRM(statementBilling.outstandingBalance)}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Itemized Unpaid / Partial Months (or Full Ledger if Settled) */}
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                        {showingOnlyUnpaid
+                          ? 'Itemized Unpaid & Partial Rental Months'
+                          : 'Month-by-Month Rental Account Schedule'}
+                      </p>
+                      {demandRows.length === 0 ? (
+                        <div className="p-4 border border-slate-200 rounded text-center text-slate-500">
+                          No rental billing periods recorded.
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse border border-slate-300 text-[11px]">
+                          <thead>
+                            <tr className="bg-slate-100 border-b border-slate-300 text-slate-700 font-semibold">
+                              <th className="py-1.5 px-2.5 border-r border-slate-200">
+                                Month
+                              </th>
+                              <th className="py-1.5 px-2.5 border-r border-slate-200">
+                                Unit
+                              </th>
+                              <th className="py-1.5 px-2.5 text-right border-r border-slate-200">
+                                Expected (RM)
+                              </th>
+                              <th className="py-1.5 px-2.5 text-right border-r border-slate-200">
+                                Paid (RM)
+                              </th>
+                              <th className="py-1.5 px-2.5 border-r border-slate-200">
+                                Receipt Ref(s)
+                              </th>
+                              <th className="py-1.5 px-2.5 text-right border-r border-slate-200">
+                                Balance O/S (RM)
+                              </th>
+                              <th className="py-1.5 px-2.5">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {demandRows.map((row) => (
+                              <tr key={row.month}>
+                                <td className="py-1.5 px-2.5 font-mono font-semibold border-r border-slate-200 whitespace-nowrap">
+                                  {formatMonthShortLabel(row.month)} ({row.month})
+                                </td>
+                                <td className="py-1.5 px-2.5 font-mono border-r border-slate-200 whitespace-nowrap">
+                                  {row.roomId || 'Unassigned'}
+                                </td>
+                                <td className="py-1.5 px-2.5 text-right font-mono tabular-nums border-r border-slate-200">
+                                  {formatRM(row.expected)}
+                                </td>
+                                <td className="py-1.5 px-2.5 text-right font-mono tabular-nums border-r border-slate-200">
+                                  {formatRM(row.paid)}
+                                </td>
+                                <td className="py-1.5 px-2.5 font-mono border-r border-slate-200">
+                                  {row.receiptRefs.length > 0
+                                    ? row.receiptRefs.join(', ')
+                                    : '—'}
+                                </td>
+                                <td className="py-1.5 px-2.5 text-right font-mono font-bold tabular-nums border-r border-slate-200">
+                                  {formatRM(Math.max(0, row.balance))}
+                                </td>
+                                <td className="py-1.5 px-2.5 font-semibold whitespace-nowrap">
+                                  {row.status}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+
+                    {/* Total Amount Due Summary */}
+                    <div className="border border-slate-300 rounded overflow-hidden">
+                      <table className="w-full text-[11px] border-collapse">
+                        <tbody>
+                          <tr className="border-b border-slate-200">
+                            <td className="py-1.5 px-3 font-medium text-slate-700">
+                              Monthly Hostel Rental Outstanding
+                            </td>
+                            <td className="py-1.5 px-3 text-right font-mono font-semibold tabular-nums">
+                              {formatRM(statementBilling.outstandingBalance)}
+                            </td>
+                          </tr>
+                          {statementBilling.depositPending > 0.009 && (
+                            <tr className="border-b border-slate-200">
+                              <td className="py-1.5 px-3 font-medium text-slate-700">
+                                Pending Security Deposit (Expected{' '}
+                                {formatRM(statementBilling.expectedDeposit)} − Paid{' '}
+                                {formatRM(statementBilling.depositPaid)})
+                              </td>
+                              <td className="py-1.5 px-3 text-right font-mono font-semibold tabular-nums">
+                                {formatRM(statementBilling.depositPending)}
+                              </td>
+                            </tr>
+                          )}
+                          {statementBilling.registrationFeePending > 0.009 && (
+                            <tr className="border-b border-slate-200">
+                              <td className="py-1.5 px-3 font-medium text-slate-700">
+                                Pending Hostel Registration Fee (Expected{' '}
+                                {formatRM(statementBilling.expectedRegistrationFee)} − Paid{' '}
+                                {formatRM(statementBilling.registrationFeePaid)})
+                              </td>
+                              <td className="py-1.5 px-3 text-right font-mono font-semibold tabular-nums">
+                                {formatRM(statementBilling.registrationFeePending)}
+                              </td>
+                            </tr>
+                          )}
+                          <tr className="bg-slate-100 font-bold text-slate-900 text-xs">
+                            <td className="py-2 px-3 uppercase tracking-wide">
+                              Total Amount Due (RM)
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              {formatRM(totalCombinedDue)}
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Payment Instructions */}
+                    <div className="border border-slate-200 rounded p-3 bg-slate-50/70 space-y-1 text-[11px] text-slate-700">
+                      <p className="font-bold text-slate-900 uppercase tracking-wide">
+                        Payment Instructions
+                      </p>
+                      <p>
+                        1. Please settle the Total Amount Due promptly via{' '}
+                        <strong>DuitNow QR</strong> or <strong>Online Bank Transfer</strong>{' '}
+                        to the <strong>Global Institute of Studies (GIS) Nilai</strong> Student Finance account.
+                      </p>
+                      <p>
+                        2. Indicate your <strong>Full Name</strong> and{' '}
+                        <strong>Student ID ({liveStatementStudent.studentId})</strong> in the transaction reference, and submit your payment slip to the GIS Nilai Hostel Administration Office for Official Receipt issuance.
+                      </p>
+                    </div>
+
+                    {/* Single Prepared By Signature Block */}
+                    <div className="pt-8 flex justify-start">
+                      <div className="w-64 space-y-1 text-[11px] text-slate-700">
+                        <p className="font-bold uppercase tracking-wider text-slate-500">
+                          Prepared By
+                        </p>
+                        <div className="h-10 border-b border-slate-400" />
+                        <p className="font-semibold text-slate-900 pt-1">
+                          {staffName || staffEmail}
+                        </p>
+                        <p className="text-slate-600">{staffRole}</p>
+                        <p className="font-mono text-slate-500">
+                          Date: {todayISO}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Pinned Footer */}
-            <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-100 bg-slate-50/50 flex items-center justify-between gap-3 text-xs text-slate-500 print:px-4 print:bg-white">
+            <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-100 bg-slate-50/50 flex items-center justify-between gap-3 text-xs text-slate-500 print:hidden">
               <span>GIS Nilai Hostel Management System</span>
               <button
                 type="button"

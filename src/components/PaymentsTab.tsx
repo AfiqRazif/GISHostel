@@ -21,6 +21,7 @@ import {
   calculateResidentBilling,
   formatRM,
   formatTimestamp,
+  generateReceiptNumber,
   getCurrentMonthISO,
   getPaymentBankRef,
   getPaymentReceiptNo,
@@ -40,12 +41,18 @@ import {
   PaymentStatus,
   PaymentType,
   PhysicalReceiptStatus,
+  RECORD_PAYMENT_MODES,
+  RecordPaymentMode,
   StaffRole,
   Student,
 } from '../types/hostel';
 import {
+  computeBulkArrearsAllocation,
+  createBulkArrearsPayment,
+  createFirstRegistrationPackagePayment,
   createPayment,
   deletePayment,
+  formatMonthShortLabel,
   markPhysicalReceiptIssued,
   updatePayment,
 } from '../lib/hostelService';
@@ -131,8 +138,15 @@ export function PaymentsTab({
   const residentSearchInputRef = useRef<HTMLInputElement | null>(null);
   const residentComboboxRef = useRef<HTMLDivElement | null>(null);
   const [billingMonth, setBillingMonth] = useState(getCurrentMonthISO());
+  const [recordMode, setRecordMode] = useState<RecordPaymentMode>('Monthly Rent');
   const [paymentType, setPaymentType] = useState<PaymentType>('Monthly Rent');
   const [amount, setAmount] = useState('');
+  const [pkgDepositAmount, setPkgDepositAmount] = useState('0');
+  const [pkgRegFeeAmount, setPkgRegFeeAmount] = useState('0');
+  const [pkgFirstMonthRentAmount, setPkgFirstMonthRentAmount] = useState('0');
+  const [bulkLumpSumAmount, setBulkLumpSumAmount] = useState('');
+  const [bulkStartingMonth, setBulkStartingMonth] = useState(getCurrentMonthISO());
+  const [bulkReceiptNo, setBulkReceiptNo] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('DuitNow QR');
   const [bankRefNo, setBankRefNo] = useState('');
   const [paymentDate, setPaymentDate] = useState(getTodayISO());
@@ -235,6 +249,7 @@ export function PaymentsTab({
     setResidentSearchQuery('');
     setResidentDropdownOpen(false);
     setBillingMonth(getCurrentMonthISO());
+    setRecordMode('Monthly Rent');
     setPaymentType('Monthly Rent');
     setAmount(
       prefillRequest.amount > 0
@@ -308,7 +323,13 @@ export function PaymentsTab({
   }, [editingPayment, selectedStudentId, students]);
 
   const installmentPreview = useMemo(() => {
-    if (!activeModalStudent || !isRentCreditType(paymentType)) return null;
+    const activeType = editingPayment ? paymentType : recordMode;
+    if (
+      !activeModalStudent ||
+      !isRentCreditType(activeType as PaymentType)
+    ) {
+      return null;
+    }
     return calculateMonthInstallmentStatus(
       activeModalStudent,
       payments,
@@ -316,7 +337,67 @@ export function PaymentsTab({
       Number(amount) || 0,
       editingPayment?.paymentId
     );
-  }, [activeModalStudent, paymentType, payments, billingMonth, amount, editingPayment]);
+  }, [
+    activeModalStudent,
+    editingPayment,
+    paymentType,
+    recordMode,
+    payments,
+    billingMonth,
+    amount,
+  ]);
+
+  const pkgCombinedTotal = useMemo(() => {
+    const dep = Math.max(0, Number(pkgDepositAmount) || 0);
+    const reg = Math.max(0, Number(pkgRegFeeAmount) || 0);
+    const rent = Math.max(0, Number(pkgFirstMonthRentAmount) || 0);
+    return Math.round((dep + reg + rent) * 100) / 100;
+  }, [pkgDepositAmount, pkgRegFeeAmount, pkgFirstMonthRentAmount]);
+
+  const bulkAllocationPreview = useMemo(() => {
+    if (
+      !showAddModal ||
+      recordMode !== 'Bulk Arrears / Multi-Month Rent' ||
+      !activeModalStudent
+    ) {
+      return null;
+    }
+    return computeBulkArrearsAllocation(
+      activeModalStudent,
+      payments,
+      Number(bulkLumpSumAmount) || 0,
+      bulkStartingMonth
+    );
+  }, [
+    showAddModal,
+    recordMode,
+    activeModalStudent,
+    payments,
+    bulkLumpSumAmount,
+    bulkStartingMonth,
+  ]);
+
+  const printingReceiptRows = useMemo(() => {
+    if (!printingPayment) return [];
+    if (!printingPayment.batchReceiptGroupId) return [printingPayment];
+    const siblings = payments.filter(
+      (p) => p.batchReceiptGroupId === printingPayment.batchReceiptGroupId
+    );
+    if (siblings.length <= 1) return [printingPayment];
+    const typeOrder = (t: string) =>
+      t === 'Deposit'
+        ? 0
+        : t === 'Registration Fee'
+          ? 1
+          : t === 'Monthly Rent'
+            ? 2
+            : 3;
+    return [...siblings].sort((a, b) => {
+      const tCmp = typeOrder(a.paymentType) - typeOrder(b.paymentType);
+      if (tCmp !== 0) return tCmp;
+      return (a.billingMonth || '').localeCompare(b.billingMonth || '');
+    });
+  }, [printingPayment, payments]);
 
   const totals = useMemo(() => {
     const round2 = (n: number) => Math.round((n || 0) * 100) / 100;
@@ -415,13 +496,21 @@ export function PaymentsTab({
   ]);
 
   const handleOpenAddModal = () => {
+    const curMonth = getCurrentMonthISO();
     setFormError(null);
     setSelectedStudentId('');
     setResidentSearchQuery('');
     setResidentDropdownOpen(true);
-    setBillingMonth(getCurrentMonthISO());
+    setBillingMonth(curMonth);
+    setRecordMode('Monthly Rent');
     setPaymentType('Monthly Rent');
     setAmount('');
+    setPkgDepositAmount('0');
+    setPkgRegFeeAmount('0');
+    setPkgFirstMonthRentAmount('0');
+    setBulkLumpSumAmount('');
+    setBulkStartingMonth(curMonth);
+    setBulkReceiptNo(generateReceiptNumber(curMonth, payments));
     setPaymentMethod('DuitNow QR');
     setBankRefNo('');
     setPaymentDate(getTodayISO());
@@ -467,13 +556,20 @@ export function PaymentsTab({
 
       const extracted = (await resp.json()) as ScannedReceiptResult;
       if (extracted.amount > 0) {
-        setAmount(extracted.amount.toFixed(2));
+        if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+          setBulkLumpSumAmount(extracted.amount.toFixed(2));
+        } else {
+          setAmount(extracted.amount.toFixed(2));
+        }
       }
       if (extracted.transactionDate) {
         setPaymentDate(extracted.transactionDate);
       }
       if (extracted.billingMonth) {
         setBillingMonth(extracted.billingMonth);
+        if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+          setBulkStartingMonth(extracted.billingMonth);
+        }
       }
       if (
         extracted.paymentMethod === 'DuitNow QR' ||
@@ -539,14 +635,70 @@ export function PaymentsTab({
     return null;
   };
 
+  const populatePackageDefaults = (st: Student, targetMonth: string) => {
+    const billing =
+      studentBillingMap.get(st.studentId) || calculateResidentBilling(st, payments);
+    const depRem = Math.max(
+      0,
+      Math.round((billing.expectedDeposit - billing.depositPaid) * 100) / 100
+    );
+    const regRem = Math.max(
+      0,
+      Math.round(
+        (billing.expectedRegistrationFee - billing.registrationFeePaid) * 100
+      ) / 100
+    );
+    const monthInfo = calculateMonthInstallmentStatus(st, payments, targetMonth, 0);
+    const firstMonthDefault =
+      monthInfo.remainingBeforeEntry > 0.009
+        ? monthInfo.remainingBeforeEntry
+        : billing.firstMonthCharge > 0.009 &&
+            targetMonth === (st.checkInDate || '').slice(0, 7)
+          ? billing.firstMonthCharge
+          : billing.effectiveMonthlyFee;
+    setPkgDepositAmount(depRem.toFixed(2));
+    setPkgRegFeeAmount(regRem.toFixed(2));
+    setPkgFirstMonthRentAmount(
+      Math.max(0, Math.round(firstMonthDefault * 100) / 100).toFixed(2)
+    );
+  };
+
+  const populateBulkDefaults = (st: Student) => {
+    const billing =
+      studentBillingMap.get(st.studentId) || calculateResidentBilling(st, payments);
+    if (billing.outstandingBalance > 0.009) {
+      setBulkLumpSumAmount(billing.outstandingBalance.toFixed(2));
+    } else if (billing.effectiveMonthlyFee > 0.009) {
+      setBulkLumpSumAmount(billing.effectiveMonthlyFee.toFixed(2));
+    } else {
+      setBulkLumpSumAmount('');
+    }
+    if (!bulkReceiptNo.trim()) {
+      setBulkReceiptNo(
+        generateReceiptNumber(bulkStartingMonth || getCurrentMonthISO(), payments)
+      );
+    }
+  };
+
   const handleSelectResident = (st: Student) => {
     setSelectedStudentId(st.studentId);
     setResidentSearchQuery('');
     setResidentDropdownOpen(false);
     setFormError(null);
-    const suggested = getSuggestedAmountForResident(st, paymentType);
-    if (suggested !== null) {
-      setAmount(suggested);
+    if (recordMode === 'First Registration Package') {
+      const checkInYM = (st.checkInDate || '').slice(0, 7);
+      const targetMonth = /^\d{4}-\d{2}$/.test(checkInYM)
+        ? checkInYM
+        : billingMonth;
+      setBillingMonth(targetMonth);
+      populatePackageDefaults(st, targetMonth);
+    } else if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+      populateBulkDefaults(st);
+    } else {
+      const suggested = getSuggestedAmountForResident(st, recordMode as PaymentType);
+      if (suggested !== null) {
+        setAmount(suggested);
+      }
     }
   };
 
@@ -559,13 +711,12 @@ export function PaymentsTab({
     });
   };
 
-  const handlePaymentTypeChange = (nextType: PaymentType) => {
-    setPaymentType(nextType);
-    if (nextType === 'Rent Refund') {
+  const handleRecordModeChange = (nextMode: RecordPaymentMode) => {
+    setRecordMode(nextMode);
+    if (nextMode === 'Rent Refund') {
       setApplyLeniencyWaiver(true);
     }
-    const st = students.find((s) => s.studentId === selectedStudentId);
-    if (nextType === 'Rebate / Fee Waiver') {
+    if (nextMode === 'Rebate / Fee Waiver') {
       setPaymentMethod('Internal Adjustment');
       setStatus('Waived');
       return;
@@ -578,8 +729,34 @@ export function PaymentsTab({
       setStatus('Paid');
     }
 
+    const st = students.find((s) => s.studentId === selectedStudentId);
+    if (nextMode === 'First Registration Package') {
+      if (st) {
+        const checkInYM = (st.checkInDate || '').slice(0, 7);
+        const targetMonth = /^\d{4}-\d{2}$/.test(checkInYM)
+          ? checkInYM
+          : billingMonth;
+        setBillingMonth(targetMonth);
+        populatePackageDefaults(st, targetMonth);
+      }
+      return;
+    }
+
+    if (nextMode === 'Bulk Arrears / Multi-Month Rent') {
+      if (!bulkReceiptNo.trim()) {
+        setBulkReceiptNo(
+          generateReceiptNumber(bulkStartingMonth || getCurrentMonthISO(), payments)
+        );
+      }
+      if (st) {
+        populateBulkDefaults(st);
+      }
+      return;
+    }
+
+    setPaymentType(nextMode as PaymentType);
     if (!st) return;
-    const suggested = getSuggestedAmountForResident(st, nextType);
+    const suggested = getSuggestedAmountForResident(st, nextMode as PaymentType);
     if (suggested !== null) {
       setAmount(suggested);
     }
@@ -597,31 +774,78 @@ export function PaymentsTab({
     setSubmitting(true);
     setFormError(null);
     try {
-      const parsedAmount = Number(amount);
-      const result = await createPayment(
-        {
-          student: st,
-          billingMonth,
-          paymentType,
-          amount: parsedAmount,
-          waivedAmount:
-            paymentType === 'Rent Refund' && applyLeniencyWaiver ? parsedAmount : 0,
-          applyLeniencyWaiver:
-            paymentType === 'Rent Refund' ? applyLeniencyWaiver : false,
-          paymentMethod,
-          bankRefNo,
-          paymentDate,
-          status,
-          notes,
-          proofImageData,
-        },
-        payments,
-        staffEmail
-      );
-      setShowAddModal(false);
-      setFeedbackBanner(
-        `Recorded ${result.receiptNo} · ${formatRM(parsedAmount)} (${paymentType}) for ${st.fullName}.`
-      );
+      if (recordMode === 'First Registration Package') {
+        const result = await createFirstRegistrationPackagePayment(
+          {
+            student: st,
+            billingMonth,
+            depositAmount: Number(pkgDepositAmount) || 0,
+            registrationFeeAmount: Number(pkgRegFeeAmount) || 0,
+            firstMonthRentAmount: Number(pkgFirstMonthRentAmount) || 0,
+            paymentMethod,
+            bankRefNo,
+            paymentDate,
+            status,
+            notes,
+            proofImageData,
+          },
+          payments,
+          staffEmail
+        );
+        setShowAddModal(false);
+        setFeedbackBanner(
+          `Recorded combined First Registration Package ${result.receiptNo} · ${formatRM(result.totalAmount)} (${result.createdCount} line items) for ${st.fullName}.`
+        );
+      } else if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+        const parsedLumpSum = Number(bulkLumpSumAmount) || 0;
+        const result = await createBulkArrearsPayment(
+          {
+            student: st,
+            lumpSumAmount: parsedLumpSum,
+            startingMonth: bulkStartingMonth,
+            customReceiptNo: bulkReceiptNo,
+            paymentMethod,
+            bankRefNo,
+            paymentDate,
+            status,
+            notes,
+            proofImageData,
+          },
+          payments,
+          staffEmail
+        );
+        setShowAddModal(false);
+        setFeedbackBanner(
+          `Recorded Bulk Rent Receipt ${result.receiptNo} · ${formatRM(result.totalAmount)} across ${result.items.length} month(s) for ${st.fullName}.`
+        );
+      } else {
+        const singleType = recordMode as PaymentType;
+        const parsedAmount = Number(amount);
+        const result = await createPayment(
+          {
+            student: st,
+            billingMonth,
+            paymentType: singleType,
+            amount: parsedAmount,
+            waivedAmount:
+              singleType === 'Rent Refund' && applyLeniencyWaiver ? parsedAmount : 0,
+            applyLeniencyWaiver:
+              singleType === 'Rent Refund' ? applyLeniencyWaiver : false,
+            paymentMethod,
+            bankRefNo,
+            paymentDate,
+            status,
+            notes,
+            proofImageData,
+          },
+          payments,
+          staffEmail
+        );
+        setShowAddModal(false);
+        setFeedbackBanner(
+          `Recorded ${result.receiptNo} · ${formatRM(parsedAmount)} (${singleType}) for ${st.fullName}.`
+        );
+      }
     } catch (err) {
       setFormError(
         err instanceof Error ? err.message : 'Failed to record payment.'
@@ -1077,7 +1301,12 @@ export function PaymentsTab({
                   return (
                     <tr key={p.paymentId} className="group hover:bg-slate-50">
                       <td className="py-3 px-4 font-mono text-xs font-semibold text-blue-900 whitespace-nowrap sticky left-0 z-10 bg-white group-hover:bg-slate-50 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.08)] border-r border-slate-100">
-                        {receiptNo}
+                        <div>{receiptNo}</div>
+                        {p.batchReceiptGroupId && (
+                          <span className="font-sans text-[10px] font-medium text-slate-500">
+                            Combined Receipt
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <p className="font-medium text-slate-900 whitespace-nowrap">
@@ -1499,6 +1728,16 @@ export function PaymentsTab({
                                 </p>
                               </div>
                             </div>
+                            {selBilling.creditBalance > 0.009 && (
+                              <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                                <span className="font-medium">
+                                  Advance Rent Credit Available
+                                </span>
+                                <span className="font-mono font-bold tabular-nums">
+                                  {formatRM(selBilling.creditBalance)}
+                                </span>
+                              </div>
+                            )}
                           </div>
                         );
                       })()
@@ -1616,10 +1855,15 @@ export function PaymentsTab({
                                         className={
                                           b.outstandingBalance > 0.009
                                             ? 'font-semibold text-red-700'
-                                            : 'text-slate-500'
+                                            : b.creditBalance > 0.009
+                                              ? 'font-semibold text-emerald-700'
+                                              : 'text-slate-500'
                                         }
                                       >
-                                        Rent O/S: {formatRM(b.outstandingBalance)}
+                                        {b.creditBalance > 0.009 &&
+                                        b.outstandingBalance <= 0.009
+                                          ? `Adv. Credit: ${formatRM(b.creditBalance)}`
+                                          : `Rent O/S: ${formatRM(b.outstandingBalance)}`}
                                       </div>
                                       <div className="text-[10px] flex items-center justify-end gap-2">
                                         <span
@@ -1653,50 +1897,74 @@ export function PaymentsTab({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        {paymentType === 'Rent Refund' ||
-                        paymentType === 'Deposit Refund'
-                          ? 'Refunded Month (YYYY-MM)'
-                          : 'Billing Month'}
-                      </label>
-                      <input
-                        type="month"
-                        required
-                        value={billingMonth}
-                        onChange={(e) => setBillingMonth(e.target.value)}
-                        className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
-                      />
-                    </div>
+                    {recordMode === 'Bulk Arrears / Multi-Month Rent' ? (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Starting / Carry-Forward Month (YYYY-MM)
+                        </label>
+                        <input
+                          type="month"
+                          required
+                          value={bulkStartingMonth}
+                          onChange={(e) => setBulkStartingMonth(e.target.value)}
+                          className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        />
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          {recordMode === 'Rent Refund' ||
+                          recordMode === 'Deposit Refund'
+                            ? 'Refunded Month (YYYY-MM)'
+                            : recordMode === 'First Registration Package'
+                              ? 'First Month Rent Billing Month'
+                              : 'Billing Month'}
+                        </label>
+                        <input
+                          type="month"
+                          required
+                          value={billingMonth}
+                          onChange={(e) => {
+                            const nextYM = e.target.value;
+                            setBillingMonth(nextYM);
+                            if (
+                              recordMode === 'First Registration Package' &&
+                              activeModalStudent
+                            ) {
+                              populatePackageDefaults(activeModalStudent, nextYM);
+                            }
+                          }}
+                          className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        />
+                      </div>
+                    )}
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
                         Payment Type
                       </label>
                       <select
-                        value={paymentType}
+                        value={recordMode}
                         onChange={(e) =>
-                          handlePaymentTypeChange(e.target.value as PaymentType)
+                          handleRecordModeChange(e.target.value as RecordPaymentMode)
                         }
                         className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                       >
-                        {PAYMENT_TYPES.map((t) => (
-                          <option key={t} value={t}>
-                            {t === 'Registration/Deposit'
-                              ? 'Registration/Deposit (Legacy)'
-                              : t}
+                        {RECORD_PAYMENT_MODES.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.label}
                           </option>
                         ))}
                       </select>
                     </div>
                   </div>
 
-                  {paymentType === 'Rebate / Fee Waiver' && (
+                  {recordMode === 'Rebate / Fee Waiver' && (
                     <div className="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-900">
                       One-time waiver credits the resident&apos;s rent balance without adding to Cash/Bank collected totals.
                     </div>
                   )}
 
-                  {paymentType === 'Rent Refund' && (
+                  {recordMode === 'Rent Refund' && (
                     <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 space-y-2 text-xs text-rose-900">
                       <p className="font-medium">
                         Management-approved Monthly Rent Refund deducts the refunded amount from collected rent totals and monthly reports.
@@ -1715,88 +1983,297 @@ export function PaymentsTab({
                     </div>
                   )}
 
-                  {(paymentType === 'Deposit' ||
-                    paymentType === 'Registration Fee') && (
+                  {(recordMode === 'Deposit' ||
+                    recordMode === 'Registration Fee') && (
                     <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900">
-                      Settled <strong>{paymentType}</strong> receipts automatically update the resident&apos;s upfront fee balance without counting toward Monthly Rent arrears.
+                      Settled <strong>{recordMode}</strong> receipts automatically update the resident&apos;s upfront fee balance without counting toward Monthly Rent arrears.
                     </div>
                   )}
 
-                  {paymentType === 'Deposit Refund' && (
+                  {recordMode === 'Deposit Refund' && (
                     <div className="p-2.5 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-900">
                       Deposit Refund records the return of security deposit and does not alter Monthly Rent Paid or Rent Outstanding Balance.
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        {paymentType === 'Rent Refund' ||
-                        paymentType === 'Deposit Refund'
-                          ? 'Refund Amount (RM)'
-                          : 'Amount (RM)'}
-                      </label>
-                      <input
-                        type="number"
-                        required
-                        min={0}
-                        max={50000}
-                        step="0.01"
-                        value={amount}
-                        onChange={(e) => setAmount(e.target.value)}
-                        className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Payment Status
-                      </label>
-                      <select
-                        value={status}
-                        onChange={(e) => setStatus(e.target.value as PaymentStatus)}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
-                      >
-                        {PAYMENT_STATUSES.map((st) => (
-                          <option key={st} value={st}>
-                            {st}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  {installmentPreview && (
-                    <div
-                      className={`p-3 rounded-lg border text-xs space-y-1 ${
-                        installmentPreview.isFullSettlement
-                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                          : 'bg-amber-50 border-amber-200 text-amber-900'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 font-semibold">
-                        <span>
-                          {installmentPreview.remainingBeforeEntry <= 0.009
-                            ? `${billingMonth} Already Settled`
-                            : installmentPreview.isFullSettlement
-                              ? `Full Settlement for ${billingMonth}`
-                              : `Partial / Installment Payment (${formatRM(installmentPreview.remainingAfterEntry)} remaining)`}
-                        </span>
-                        <span className="font-mono tabular-nums">
-                          Target: {formatRM(installmentPreview.monthTargetCharge)}
+                  {recordMode === 'First Registration Package' ? (
+                    <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-3.5 space-y-3">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                          <p className="text-xs font-semibold text-slate-900">
+                            Combined First Registration Breakdown
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            Saves non-zero portions as linked Deposit, Registration Fee, and Monthly Rent entries under one official receipt.
+                          </p>
+                        </div>
+                        <span className="font-mono text-xs font-bold text-blue-900 tabular-nums">
+                          Total: {formatRM(pkgCombinedTotal)}
                         </span>
                       </div>
-                      <p className="text-xs opacity-90 tabular-nums">
-                        Prior credited for {billingMonth}:{' '}
-                        <strong className="font-mono">
-                          {formatRM(installmentPreview.alreadyCreditedForMonth)}
-                        </strong>{' '}
-                        ({installmentPreview.existingInstallmentsCount} prior{' '}
-                        {installmentPreview.existingInstallmentsCount === 1
-                          ? 'entry'
-                          : 'entries'}
-                        )
-                      </p>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Deposit Portion (RM)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={50000}
+                            step="0.01"
+                            value={pkgDepositAmount}
+                            onChange={(e) => setPkgDepositAmount(e.target.value)}
+                            className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Registration Fee Portion (RM)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={50000}
+                            step="0.01"
+                            value={pkgRegFeeAmount}
+                            onChange={(e) => setPkgRegFeeAmount(e.target.value)}
+                            className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            First Month Rent Portion (RM)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={50000}
+                            step="0.01"
+                            value={pkgFirstMonthRentAmount}
+                            onChange={(e) =>
+                              setPkgFirstMonthRentAmount(e.target.value)
+                            }
+                            className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center pt-1">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Payment Status
+                          </label>
+                          <select
+                            value={status}
+                            onChange={(e) => setStatus(e.target.value as PaymentStatus)}
+                            className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          >
+                            {PAYMENT_STATUSES.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="bg-white border border-blue-200 rounded-lg px-3.5 py-2 flex items-center justify-between">
+                          <span className="text-xs font-semibold text-slate-700">
+                            Total Combined Receipt Amount
+                          </span>
+                          <span className="font-mono text-base font-bold text-blue-900 tabular-nums">
+                            {formatRM(pkgCombinedTotal)}
+                          </span>
+                        </div>
+                      </div>
                     </div>
+                  ) : recordMode === 'Bulk Arrears / Multi-Month Rent' ? (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Lump-Sum Amount (RM) <span className="text-red-600">*</span>
+                          </label>
+                          <input
+                            type="number"
+                            required
+                            min={0.01}
+                            max={50000}
+                            step="0.01"
+                            value={bulkLumpSumAmount}
+                            onChange={(e) => setBulkLumpSumAmount(e.target.value)}
+                            placeholder="e.g. 750.00"
+                            className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Official Receipt No.
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={32}
+                            value={bulkReceiptNo}
+                            onChange={(e) => setBulkReceiptNo(e.target.value)}
+                            placeholder="Auto-generated if blank"
+                            className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Payment Status
+                          </label>
+                          <select
+                            value={status}
+                            onChange={(e) => setStatus(e.target.value as PaymentStatus)}
+                            className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          >
+                            {PAYMENT_STATUSES.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {bulkAllocationPreview ? (
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div>
+                              <p className="text-xs font-semibold text-slate-900">
+                                Receipt Allocation Preview (Oldest-First FIFO)
+                              </p>
+                              <p className="text-[11px] text-slate-500 tabular-nums">
+                                Open Arrears: {formatRM(bulkAllocationPreview.totalOpenArrearsBefore)} · Cleared: {formatRM(bulkAllocationPreview.arrearsClearedTotal)}
+                                {bulkAllocationPreview.carryForwardTotal > 0.009
+                                  ? ` · Carry-Forward Credit: ${formatRM(bulkAllocationPreview.carryForwardTotal)}`
+                                  : ''}
+                              </p>
+                            </div>
+                            <span className="font-mono text-xs font-bold text-blue-900 tabular-nums">
+                              Total: {formatRM(bulkAllocationPreview.totalAllocated)}
+                            </span>
+                          </div>
+
+                          {bulkAllocationPreview.items.length === 0 ? (
+                            <p className="text-xs text-slate-500">
+                              Enter a Lump-Sum Amount above RM 0.00 to preview month-by-month FIFO allocation.
+                            </p>
+                          ) : (
+                            <div className="bg-white border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-48 overflow-y-auto">
+                              {bulkAllocationPreview.items.map((item) => (
+                                <div
+                                  key={item.month}
+                                  className="px-3 py-2 flex items-center justify-between gap-3 text-xs"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="font-mono font-semibold text-slate-900">
+                                      {item.month}
+                                    </span>
+                                    <span className="text-slate-500">
+                                      ({formatMonthShortLabel(item.month)})
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2.5 shrink-0">
+                                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                                      {formatRM(item.amount)}
+                                    </span>
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                                        item.tag === 'Cleared'
+                                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                          : item.tag === 'Partial'
+                                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                            : 'bg-blue-50 text-blue-900 border-blue-200'
+                                      }`}
+                                    >
+                                      {item.tag}
+                                    </span>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                          Select a resident above to preview oldest-first FIFO arrears allocation and next-month carry-forward.
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            {recordMode === 'Rent Refund' ||
+                            recordMode === 'Deposit Refund'
+                              ? 'Refund Amount (RM)'
+                              : 'Amount (RM)'}
+                          </label>
+                          <input
+                            type="number"
+                            required
+                            min={0}
+                            max={50000}
+                            step="0.01"
+                            value={amount}
+                            onChange={(e) => setAmount(e.target.value)}
+                            className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Payment Status
+                          </label>
+                          <select
+                            value={status}
+                            onChange={(e) => setStatus(e.target.value as PaymentStatus)}
+                            className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          >
+                            {PAYMENT_STATUSES.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {installmentPreview && (
+                        <div
+                          className={`p-3 rounded-lg border text-xs space-y-1 ${
+                            installmentPreview.isFullSettlement
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 font-semibold">
+                            <span>
+                              {installmentPreview.remainingBeforeEntry <= 0.009
+                                ? `${billingMonth} Already Settled`
+                                : installmentPreview.isFullSettlement
+                                  ? `Full Settlement for ${billingMonth}`
+                                  : `Partial / Installment Payment (${formatRM(installmentPreview.remainingAfterEntry)} remaining)`}
+                            </span>
+                            <span className="font-mono tabular-nums">
+                              Target: {formatRM(installmentPreview.monthTargetCharge)}
+                            </span>
+                          </div>
+                          <p className="text-xs opacity-90 tabular-nums">
+                            Prior credited for {billingMonth}:{' '}
+                            <strong className="font-mono">
+                              {formatRM(installmentPreview.alreadyCreditedForMonth)}
+                            </strong>{' '}
+                            ({installmentPreview.existingInstallmentsCount} prior{' '}
+                            {installmentPreview.existingInstallmentsCount === 1
+                              ? 'entry'
+                              : 'entries'}
+                            )
+                          </p>
+                        </div>
+                      )}
+                    </>
                   )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1818,8 +2295,8 @@ export function PaymentsTab({
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
-                        {paymentType === 'Rent Refund' ||
-                        paymentType === 'Deposit Refund'
+                        {recordMode === 'Rent Refund' ||
+                        recordMode === 'Deposit Refund'
                           ? 'Refund Date'
                           : 'Transaction Date'}
                       </label>
@@ -1835,8 +2312,8 @@ export function PaymentsTab({
 
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      {paymentType === 'Rent Refund' ||
-                      paymentType === 'Deposit Refund'
+                      {recordMode === 'Rent Refund' ||
+                      recordMode === 'Deposit Refund'
                         ? 'Voucher / Reference No.'
                         : 'Bank Reference No.'}
                     </label>
@@ -1846,9 +2323,9 @@ export function PaymentsTab({
                       value={bankRefNo}
                       onChange={(e) => setBankRefNo(e.target.value)}
                       placeholder={
-                        paymentType === 'Rent Refund'
+                        recordMode === 'Rent Refund'
                           ? 'e.g. PV-REFUND-202611'
-                          : paymentType === 'Deposit Refund'
+                          : recordMode === 'Deposit Refund'
                             ? 'e.g. PV-DEP-202611'
                             : 'e.g. DUITNOW-20261118-01'
                       }
@@ -1858,9 +2335,9 @@ export function PaymentsTab({
 
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      {paymentType === 'Rent Refund'
+                      {recordMode === 'Rent Refund'
                         ? 'Management Approval Notes'
-                        : paymentType === 'Deposit Refund'
+                        : recordMode === 'Deposit Refund'
                           ? 'Refund / Voucher Notes'
                           : 'Remarks / Notes'}
                     </label>
@@ -1870,11 +2347,15 @@ export function PaymentsTab({
                       value={notes}
                       onChange={(e) => setNotes(e.target.value)}
                       placeholder={
-                        paymentType === 'Rent Refund'
+                        recordMode === 'Rent Refund'
                           ? 'e.g. Early checkout pro-rata refund approved by Management'
-                          : paymentType === 'Deposit Refund'
+                          : recordMode === 'Deposit Refund'
                             ? 'e.g. Security deposit refunded via bank transfer upon check-out'
-                            : 'Optional receipt notes or waiver justification'
+                            : recordMode === 'Bulk Arrears / Multi-Month Rent'
+                              ? 'e.g. Bulk settlement of arrears + advance credit'
+                              : recordMode === 'First Registration Package'
+                                ? 'e.g. Check-in registration package settlement'
+                                : 'Optional receipt notes or waiver justification'
                       }
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                     />
@@ -1897,11 +2378,15 @@ export function PaymentsTab({
                   >
                     {submitting
                       ? 'Recording...'
-                      : paymentType === 'Rent Refund'
+                      : recordMode === 'Rent Refund'
                         ? 'Record Rent Refund'
-                        : paymentType === 'Deposit Refund'
+                        : recordMode === 'Deposit Refund'
                           ? 'Record Deposit Refund'
-                          : 'Issue Receipt & Save'}
+                          : recordMode === 'First Registration Package'
+                            ? `Issue Combined Receipt (${formatRM(pkgCombinedTotal)})`
+                            : recordMode === 'Bulk Arrears / Multi-Month Rent'
+                              ? 'Split & Issue Bulk Receipt'
+                              : 'Issue Receipt & Save'}
                   </button>
                 </div>
               </form>
@@ -2466,9 +2951,11 @@ export function PaymentsTab({
                       Transaction Metadata
                     </p>
                     <p className="text-slate-700">
-                      Billing Month:{' '}
+                      Billing Period:{' '}
                       <span className="font-mono font-semibold text-slate-900">
-                        {printingPayment.billingMonth}
+                        {Array.from(
+                          new Set(printingReceiptRows.map((r) => r.billingMonth))
+                        ).join(', ')}
                       </span>
                     </p>
                     <p className="text-slate-700">
@@ -2510,79 +2997,97 @@ export function PaymentsTab({
                     </tr>
                   </thead>
                   <tbody>
-                    <tr className="border-b border-slate-100">
-                      <td className="py-3 px-4">
-                        <p className="font-semibold text-slate-900">
-                          {printingPayment.paymentType}
-                        </p>
-                        {printingPayment.notes && (
-                          <p className="text-slate-600 mt-0.5">
-                            {printingPayment.notes}
+                    {printingReceiptRows.map((row) => (
+                      <tr key={row.paymentId} className="border-b border-slate-100">
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-slate-900">
+                            {row.paymentType}
                           </p>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-slate-700">
-                        {printingPayment.billingMonth}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono font-semibold text-slate-900 tabular-nums">
-                        {formatRM(printingPayment.amount)}
-                      </td>
-                    </tr>
+                          {row.notes && (
+                            <p className="text-slate-600 mt-0.5">{row.notes}</p>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-700">
+                          {row.billingMonth}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-semibold text-slate-900 tabular-nums">
+                          {formatRM(row.amount)}
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
 
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50 border border-slate-200 rounded-lg p-4">
-                  <div className="text-xs text-slate-600">
-                    {printingPayment.paymentType === 'Rent Refund' ? (
-                      <span>
-                        Management-approved rent refund disbursed ({printingPayment.paymentMethod})
-                        {getRentRefundWaivedAmount(printingPayment) > 0
-                          ? ` · Leniency Waiver of ${formatRM(getRentRefundWaivedAmount(printingPayment))} applied`
-                          : ''}
-                      </span>
-                    ) : printingPayment.paymentType === 'Deposit Refund' ? (
-                      <span>
-                        Security deposit refund disbursed ({printingPayment.paymentMethod}) · Non-rent deposit return
-                      </span>
-                    ) : isCashPaymentType(printingPayment.paymentType) ? (
-                      <span>
-                        Cash / Bank Settlement Amount ({printingPayment.paymentMethod})
-                      </span>
-                    ) : (
-                      <span>
-                        Non-cash internal rebate / fee waiver applied to rent balance (excluded from cash collection totals).
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-right shrink-0">
-                    <p className="text-xs uppercase tracking-wider text-slate-500 font-semibold">
-                      {printingPayment.paymentType === 'Rent Refund'
-                        ? 'Total Cash Refunded'
-                        : printingPayment.paymentType === 'Deposit Refund'
-                          ? 'Total Deposit Refunded'
-                          : 'Total Cash Received'}
-                    </p>
-                    <p
-                      className={`font-mono text-xl font-bold tabular-nums ${
-                        printingPayment.paymentType === 'Rent Refund'
-                          ? 'text-rose-700'
-                          : printingPayment.paymentType === 'Deposit Refund'
-                            ? 'text-teal-800'
-                            : 'text-slate-900'
-                      }`}
-                    >
-                      {printingPayment.paymentType === 'Rent Refund' ||
-                      printingPayment.paymentType === 'Deposit Refund'
-                        ? printingPayment.status === 'Paid'
-                          ? `-${formatRM(printingPayment.amount)}`
-                          : formatRM(0)
-                        : isCashPaymentType(printingPayment.paymentType) &&
-                            printingPayment.status === 'Paid'
-                          ? formatRM(printingPayment.amount)
-                          : formatRM(0)}
-                    </p>
-                  </div>
-                </div>
+                {(() => {
+                  const totalCashReceipt = printingReceiptRows
+                    .filter(
+                      (r) =>
+                        isCashPaymentType(r.paymentType) && r.status === 'Paid'
+                    )
+                    .reduce((s, r) => s + r.amount, 0);
+
+                  return (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50 border border-slate-200 rounded-lg p-4">
+                      <div className="text-xs text-slate-600">
+                        {printingReceiptRows.length > 1 ? (
+                          <span>
+                            Combined Official Receipt ({printingReceiptRows.length}{' '}
+                            linked ledger items · {printingPayment.paymentMethod})
+                          </span>
+                        ) : printingPayment.paymentType === 'Rent Refund' ? (
+                          <span>
+                            Management-approved rent refund disbursed ({printingPayment.paymentMethod})
+                            {getRentRefundWaivedAmount(printingPayment) > 0
+                              ? ` · Leniency Waiver of ${formatRM(getRentRefundWaivedAmount(printingPayment))} applied`
+                              : ''}
+                          </span>
+                        ) : printingPayment.paymentType === 'Deposit Refund' ? (
+                          <span>
+                            Security deposit refund disbursed ({printingPayment.paymentMethod}) · Non-rent deposit return
+                          </span>
+                        ) : isCashPaymentType(printingPayment.paymentType) ? (
+                          <span>
+                            Cash / Bank Settlement Amount ({printingPayment.paymentMethod})
+                          </span>
+                        ) : (
+                          <span>
+                            Non-cash internal rebate / fee waiver applied to rent balance (excluded from cash collection totals).
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-right shrink-0">
+                        <p className="text-xs uppercase tracking-wider text-slate-500 font-semibold">
+                          {printingPayment.paymentType === 'Rent Refund'
+                            ? 'Total Cash Refunded'
+                            : printingPayment.paymentType === 'Deposit Refund'
+                              ? 'Total Deposit Refunded'
+                              : 'Total Cash Received'}
+                        </p>
+                        <p
+                          className={`font-mono text-xl font-bold tabular-nums ${
+                            printingPayment.paymentType === 'Rent Refund'
+                              ? 'text-rose-700'
+                              : printingPayment.paymentType === 'Deposit Refund'
+                                ? 'text-teal-800'
+                                : 'text-slate-900'
+                          }`}
+                        >
+                          {printingReceiptRows.length > 1
+                            ? formatRM(totalCashReceipt)
+                            : printingPayment.paymentType === 'Rent Refund' ||
+                                printingPayment.paymentType === 'Deposit Refund'
+                              ? printingPayment.status === 'Paid'
+                                ? `-${formatRM(printingPayment.amount)}`
+                                : formatRM(0)
+                              : isCashPaymentType(printingPayment.paymentType) &&
+                                  printingPayment.status === 'Paid'
+                                ? formatRM(printingPayment.amount)
+                                : formatRM(0)}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500">
                   <div>

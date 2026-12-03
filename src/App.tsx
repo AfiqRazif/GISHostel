@@ -407,6 +407,7 @@ function HostelPortal() {
               students={students}
               rooms={rooms}
               payments={payments}
+              staffName={currentStaffUser.fullName}
               staffEmail={staffEmail}
               staffRole={currentStaffUser.role}
               loading={dataLoading}

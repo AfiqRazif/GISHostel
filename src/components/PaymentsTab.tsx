@@ -1488,16 +1488,16 @@ export function PaymentsTab({
       {/* Record Payment Modal */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4 print:hidden">
-          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-xl border border-slate-200">
+          <div className="w-[95vw] max-w-4xl lg:max-w-5xl max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-xl border border-slate-200">
             {/* Pinned Header */}
-            <div className="shrink-0 px-4 sm:px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-4">
-              <h2 className="font-display text-lg font-semibold text-slate-900">
+            <div className="shrink-0 px-3 sm:px-5 lg:px-6 py-3 sm:py-4 border-b border-slate-100 flex items-center justify-between gap-4 bg-white">
+              <h2 className="font-display text-base sm:text-lg lg:text-xl font-semibold text-slate-900">
                 Record Hostel Transaction
               </h2>
               <button
                 type="button"
                 onClick={() => setShowAddModal(false)}
-                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
                 aria-label="Close modal"
               >
                 <X className="w-5 h-5" />
@@ -1506,16 +1506,16 @@ export function PaymentsTab({
 
             {students.length === 0 ? (
               <>
-                <div className="flex-1 overflow-y-auto min-h-0 p-4 sm:p-6">
-                  <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                <div className="flex-1 overflow-y-auto min-h-0 p-3 sm:p-5 lg:p-6">
+                  <div className="p-3 sm:p-4 rounded-lg bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-900">
                     Register at least one resident in the Students tab before recording payments.
                   </div>
                 </div>
-                <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-100 bg-slate-50/50 flex items-center justify-end">
+                <div className="shrink-0 px-3 sm:px-5 lg:px-6 py-3 sm:py-3.5 border-t border-slate-200 bg-slate-50/80 flex items-center justify-end">
                   <button
                     type="button"
                     onClick={() => setShowAddModal(false)}
-                    className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                    className="px-4 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
                   >
                     Close
                   </button>
@@ -1527,379 +1527,394 @@ export function PaymentsTab({
                 className="flex flex-col flex-1 min-h-0 overflow-hidden"
               >
                 {/* Scrollable Body */}
-                <div className="flex-1 overflow-y-auto min-h-0 p-4 sm:p-6 space-y-4">
+                <div className="flex-1 overflow-y-auto min-h-0 p-3 sm:p-5 lg:p-6 space-y-4 sm:space-y-5">
                   {formError && (
-                    <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                    <div className="p-3 sm:p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700">
                       {formError}
                     </div>
                   )}
 
-                  {/* AI Proof of Payment Upload & Scanner */}
-                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-                        <Sparkles className="w-3.5 h-3.5 text-blue-900" />
-                        <span>Upload Proof of Payment (AI Auto-Fill)</span>
-                      </span>
-                      <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer whitespace-nowrap">
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>{proofImageData ? 'Replace Slip' : 'Upload Slip Image'}</span>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="sr-only"
-                          disabled={scanningProof}
-                          onChange={(e) => void handleProofFileSelected(e, true)}
-                        />
+                  {/* Top Grid: Resident Selection (7 cols) & AI Proof Upload (5 cols) */}
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 sm:gap-4 items-start">
+                    <div className="lg:col-span-7">
+                      <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1.5">
+                        Resident <span className="text-red-600">*</span>
                       </label>
-                    </div>
 
-                    {scanningProof && (
-                      <div className="flex items-center gap-2 text-xs text-blue-900 font-medium py-1">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Compressing slip &amp; extracting receipt details with AI...</span>
-                      </div>
-                    )}
+                      {activeModalStudent ? (
+                        (() => {
+                          const selBilling =
+                            studentBillingMap.get(activeModalStudent.studentId) ||
+                            calculateResidentBilling(activeModalStudent, payments);
+                          const depRemaining = Math.max(
+                            0,
+                            Math.round(
+                              (selBilling.expectedDeposit - selBilling.depositPaid) *
+                                100
+                            ) / 100
+                          );
+                          const regRemaining = Math.max(
+                            0,
+                            Math.round(
+                              (selBilling.expectedRegistrationFee -
+                                selBilling.registrationFeePaid) *
+                                100
+                            ) / 100
+                          );
 
-                    {aiScanInfo && (
-                      <div
-                        className={`p-2.5 rounded-md border text-xs ${
-                          aiScanInfo.status === 'verified'
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                            : 'bg-amber-50 border-amber-200 text-amber-900'
-                        }`}
-                      >
-                        {aiScanInfo.message}
-                      </div>
-                    )}
-
-                    {proofImageData && (
-                      <div className="flex items-center justify-between gap-3 pt-1">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <img
-                            src={proofImageData}
-                            alt="Uploaded payment proof preview"
-                            className="w-12 h-12 object-cover rounded border border-slate-200 bg-white shrink-0"
-                          />
-                          <div className="text-xs text-slate-600 min-w-0">
-                            <p className="font-medium text-slate-800">
-                              Compressed JPEG attached
-                            </p>
-                            <p className="truncate text-slate-500">
-                              Saved securely with ledger record
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setProofImageData(null);
-                            setAiScanInfo(null);
-                          }}
-                          className="text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer shrink-0"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Resident <span className="text-red-600">*</span>
-                    </label>
-
-                    {activeModalStudent ? (
-                      (() => {
-                        const selBilling =
-                          studentBillingMap.get(activeModalStudent.studentId) ||
-                          calculateResidentBilling(activeModalStudent, payments);
-                        const depRemaining = Math.max(
-                          0,
-                          Math.round(
-                            (selBilling.expectedDeposit - selBilling.depositPaid) *
-                              100
-                          ) / 100
-                        );
-                        const regRemaining = Math.max(
-                          0,
-                          Math.round(
-                            (selBilling.expectedRegistrationFee -
-                              selBilling.registrationFeePaid) *
-                              100
-                          ) / 100
-                        );
-
-                        return (
-                          <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3.5 space-y-2.5">
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="flex items-start gap-2.5 min-w-0">
-                                <div className="w-8 h-8 rounded-lg bg-blue-900 text-white flex items-center justify-center shrink-0 mt-0.5">
-                                  <UserCheck className="w-4 h-4" />
-                                </div>
-                                <div className="min-w-0">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <p className="text-sm font-semibold text-slate-900 truncate">
-                                      {activeModalStudent.fullName}
-                                    </p>
-                                    <span
-                                      className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
-                                        activeModalStudent.status === 'Active'
-                                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                          : activeModalStudent.status === 'Checked-Out'
-                                            ? 'bg-slate-100 text-slate-700 border-slate-200'
-                                            : 'bg-red-50 text-red-700 border-red-200'
-                                      }`}
-                                    >
-                                      {activeModalStudent.status}
-                                    </span>
+                          return (
+                            <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3 sm:p-4 space-y-2.5 sm:space-y-3">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="flex items-start gap-2.5 min-w-0">
+                                  <div className="w-8 h-8 rounded-lg bg-blue-900 text-white flex items-center justify-center shrink-0 mt-0.5">
+                                    <UserCheck className="w-4 h-4" />
                                   </div>
-                                  <p className="text-xs text-slate-600 font-mono mt-0.5">
-                                    {activeModalStudent.studentId}
-                                    {activeModalStudent.icNumber
-                                      ? ` · IC: ${activeModalStudent.icNumber}`
-                                      : ''}{' '}
-                                    ·{' '}
-                                    <span className="font-semibold text-blue-900">
-                                      {activeModalStudent.assignedRoomId || 'Unassigned'}
-                                    </span>
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="text-sm sm:text-base font-semibold text-slate-900 truncate">
+                                        {activeModalStudent.fullName}
+                                      </p>
+                                      <span
+                                        className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                                          activeModalStudent.status === 'Active'
+                                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                            : activeModalStudent.status === 'Checked-Out'
+                                              ? 'bg-slate-100 text-slate-700 border-slate-200'
+                                              : 'bg-red-50 text-red-700 border-red-200'
+                                        }`}
+                                      >
+                                        {activeModalStudent.status}
+                                      </span>
+                                    </div>
+                                    <p className="text-xs sm:text-sm text-slate-600 font-mono mt-0.5">
+                                      {activeModalStudent.studentId}
+                                      {activeModalStudent.icNumber
+                                        ? ` · IC: ${activeModalStudent.icNumber}`
+                                        : ''}{' '}
+                                      ·{' '}
+                                      <span className="font-semibold text-blue-900">
+                                        {activeModalStudent.assignedRoomId || 'Unassigned'}
+                                      </span>
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={handleClearSelectedResident}
+                                  className="px-2.5 py-1 text-xs sm:text-sm font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                >
+                                  Change
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-2.5 pt-2.5 border-t border-blue-200/70 text-xs sm:text-sm">
+                                <div className="bg-white/80 rounded-lg px-2.5 py-1.5 border border-blue-100">
+                                  <p className="text-[10px] font-medium text-slate-500 uppercase">
+                                    Monthly Rate
+                                  </p>
+                                  <p className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
+                                    {formatRM(selBilling.effectiveMonthlyFee)}
+                                  </p>
+                                </div>
+                                <div className="bg-white/80 rounded-lg px-2.5 py-1.5 border border-blue-100">
+                                  <p className="text-[10px] font-medium text-slate-500 uppercase">
+                                    Rent O/S
+                                  </p>
+                                  <p
+                                    className={`font-mono font-semibold tabular-nums mt-0.5 ${
+                                      selBilling.outstandingBalance > 0.009
+                                        ? 'text-red-700'
+                                        : 'text-emerald-700'
+                                    }`}
+                                  >
+                                    {formatRM(selBilling.outstandingBalance)}
+                                  </p>
+                                </div>
+                                <div className="bg-white/80 rounded-lg px-2.5 py-1.5 border border-blue-100">
+                                  <p className="text-[10px] font-medium text-slate-500 uppercase">
+                                    Deposit O/S
+                                  </p>
+                                  <p
+                                    className={`font-mono font-semibold tabular-nums mt-0.5 ${
+                                      depRemaining > 0.009
+                                        ? 'text-amber-800'
+                                        : 'text-emerald-700'
+                                    }`}
+                                  >
+                                    {formatRM(depRemaining)}
+                                  </p>
+                                </div>
+                                <div className="bg-white/80 rounded-lg px-2.5 py-1.5 border border-blue-100">
+                                  <p className="text-[10px] font-medium text-slate-500 uppercase">
+                                    Reg. Fee O/S
+                                  </p>
+                                  <p
+                                    className={`font-mono font-semibold tabular-nums mt-0.5 ${
+                                      regRemaining > 0.009
+                                        ? 'text-amber-800'
+                                        : 'text-emerald-700'
+                                    }`}
+                                  >
+                                    {formatRM(regRemaining)}
                                   </p>
                                 </div>
                               </div>
-
+                              {selBilling.creditBalance > 0.009 && (
+                                <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs sm:text-sm text-emerald-900">
+                                  <span className="font-medium">
+                                    Advance Rent Credit Available
+                                  </span>
+                                  <span className="font-mono font-bold tabular-nums">
+                                    {formatRM(selBilling.creditBalance)}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <div ref={residentComboboxRef} className="relative z-30">
+                          <div className="relative">
+                            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              ref={residentSearchInputRef}
+                              type="text"
+                              value={residentSearchQuery}
+                              onFocus={() => setResidentDropdownOpen(true)}
+                              onChange={(e) => {
+                                setResidentSearchQuery(e.target.value);
+                                setResidentDropdownOpen(true);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  setResidentDropdownOpen(false);
+                                } else if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  if (filteredResidentsForModal.length > 0) {
+                                    handleSelectResident(filteredResidentsForModal[0]);
+                                  }
+                                }
+                              }}
+                              placeholder="Search resident by name, Student ID, IC, or room (e.g. 5A-2-17)..."
+                              aria-label="Search resident by name, Student ID, IC, or room"
+                              aria-expanded={residentDropdownOpen}
+                              autoComplete="off"
+                              className="w-full pl-9 pr-9 py-2.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-900 focus:ring-2 focus:ring-blue-900/10"
+                            />
+                            {residentSearchQuery && (
                               <button
                                 type="button"
-                                onClick={handleClearSelectedResident}
-                                className="px-2.5 py-1 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-md transition-colors cursor-pointer shrink-0"
+                                onClick={() => {
+                                  setResidentSearchQuery('');
+                                  setResidentDropdownOpen(true);
+                                  residentSearchInputRef.current?.focus();
+                                }}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                aria-label="Clear resident search"
                               >
-                                Change
+                                <X className="w-3.5 h-3.5" />
                               </button>
-                            </div>
-
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-blue-200/70 text-xs">
-                              <div className="bg-white/80 rounded-lg px-2.5 py-1.5 border border-blue-100">
-                                <p className="text-[10px] font-medium text-slate-500 uppercase">
-                                  Monthly Rate
-                                </p>
-                                <p className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
-                                  {formatRM(selBilling.effectiveMonthlyFee)}
-                                </p>
-                              </div>
-                              <div className="bg-white/80 rounded-lg px-2.5 py-1.5 border border-blue-100">
-                                <p className="text-[10px] font-medium text-slate-500 uppercase">
-                                  Rent O/S
-                                </p>
-                                <p
-                                  className={`font-mono font-semibold tabular-nums mt-0.5 ${
-                                    selBilling.outstandingBalance > 0.009
-                                      ? 'text-red-700'
-                                      : 'text-emerald-700'
-                                  }`}
-                                >
-                                  {formatRM(selBilling.outstandingBalance)}
-                                </p>
-                              </div>
-                              <div className="bg-white/80 rounded-lg px-2.5 py-1.5 border border-blue-100">
-                                <p className="text-[10px] font-medium text-slate-500 uppercase">
-                                  Deposit O/S
-                                </p>
-                                <p
-                                  className={`font-mono font-semibold tabular-nums mt-0.5 ${
-                                    depRemaining > 0.009
-                                      ? 'text-amber-800'
-                                      : 'text-emerald-700'
-                                  }`}
-                                >
-                                  {formatRM(depRemaining)}
-                                </p>
-                              </div>
-                              <div className="bg-white/80 rounded-lg px-2.5 py-1.5 border border-blue-100">
-                                <p className="text-[10px] font-medium text-slate-500 uppercase">
-                                  Reg. Fee O/S
-                                </p>
-                                <p
-                                  className={`font-mono font-semibold tabular-nums mt-0.5 ${
-                                    regRemaining > 0.009
-                                      ? 'text-amber-800'
-                                      : 'text-emerald-700'
-                                  }`}
-                                >
-                                  {formatRM(regRemaining)}
-                                </p>
-                              </div>
-                            </div>
-                            {selBilling.creditBalance > 0.009 && (
-                              <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
-                                <span className="font-medium">
-                                  Advance Rent Credit Available
-                                </span>
-                                <span className="font-mono font-bold tabular-nums">
-                                  {formatRM(selBilling.creditBalance)}
-                                </span>
-                              </div>
                             )}
                           </div>
-                        );
-                      })()
-                    ) : (
-                      <div ref={residentComboboxRef} className="relative z-30">
-                        <div className="relative">
-                          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            ref={residentSearchInputRef}
-                            type="text"
-                            value={residentSearchQuery}
-                            onFocus={() => setResidentDropdownOpen(true)}
-                            onChange={(e) => {
-                              setResidentSearchQuery(e.target.value);
-                              setResidentDropdownOpen(true);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Escape') {
-                                setResidentDropdownOpen(false);
-                              } else if (e.key === 'Enter') {
-                                e.preventDefault();
-                                if (filteredResidentsForModal.length > 0) {
-                                  handleSelectResident(filteredResidentsForModal[0]);
-                                }
-                              }
-                            }}
-                            placeholder="Search resident by name, Student ID, IC, or room (e.g. 5A-2-17)..."
-                            aria-label="Search resident by name, Student ID, IC, or room"
-                            aria-expanded={residentDropdownOpen}
-                            autoComplete="off"
-                            className="w-full pl-9 pr-9 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-900 focus:ring-2 focus:ring-blue-900/10"
-                          />
-                          {residentSearchQuery && (
+
+                          {residentDropdownOpen && (
+                            <div className="absolute left-0 right-0 top-full mt-1 z-50 max-h-80 sm:max-h-96 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl divide-y divide-slate-100">
+                              {filteredResidentsForModal.length === 0 ? (
+                                <div className="px-4 py-5 text-center text-xs sm:text-sm text-slate-500">
+                                  No matching residents found for &ldquo;{residentSearchQuery}&rdquo;.
+                                </div>
+                              ) : (
+                                filteredResidentsForModal.map((s) => {
+                                  const b =
+                                    studentBillingMap.get(s.studentId) ||
+                                    calculateResidentBilling(s, payments);
+                                  const depOS = Math.max(
+                                    0,
+                                    Math.round((b.expectedDeposit - b.depositPaid) * 100) /
+                                      100
+                                  );
+                                  const regOS = Math.max(
+                                    0,
+                                    Math.round(
+                                      (b.expectedRegistrationFee - b.registrationFeePaid) *
+                                        100
+                                    ) / 100
+                                  );
+
+                                  return (
+                                    <button
+                                      key={s.studentId}
+                                      type="button"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => handleSelectResident(s)}
+                                      className="w-full text-left px-3.5 py-2.5 hover:bg-blue-50/70 transition-colors flex items-center justify-between gap-3 cursor-pointer"
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                                            {s.fullName}
+                                          </span>
+                                          <span className="text-xs font-mono text-slate-500">
+                                            {s.studentId}
+                                          </span>
+                                          {s.icNumber && (
+                                            <span className="text-[11px] font-mono text-slate-400">
+                                              · {s.icNumber}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                          <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                            {s.assignedRoomId || 'Unassigned'}
+                                          </span>
+                                          <span
+                                            className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                                              s.status === 'Active'
+                                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                                : s.status === 'Checked-Out'
+                                                  ? 'bg-slate-100 text-slate-600 border-slate-200'
+                                                  : 'bg-red-50 text-red-700 border-red-200'
+                                            }`}
+                                          >
+                                            {s.status}
+                                          </span>
+                                        </div>
+                                      </div>
+
+                                      <div className="text-right shrink-0 font-mono text-[11px] sm:text-xs tabular-nums space-y-0.5">
+                                        <div
+                                          className={
+                                            b.outstandingBalance > 0.009
+                                              ? 'font-semibold text-red-700'
+                                              : b.creditBalance > 0.009
+                                                ? 'font-semibold text-emerald-700'
+                                                : 'text-slate-500'
+                                          }
+                                        >
+                                          {b.creditBalance > 0.009 &&
+                                          b.outstandingBalance <= 0.009
+                                            ? `Adv. Credit: ${formatRM(b.creditBalance)}`
+                                            : `Rent O/S: ${formatRM(b.outstandingBalance)}`}
+                                        </div>
+                                        <div className="text-[10px] flex items-center justify-end gap-2">
+                                          <span
+                                            className={
+                                              depOS > 0.009
+                                                ? 'font-semibold text-amber-800'
+                                                : 'text-slate-400'
+                                            }
+                                          >
+                                            Dep. O/S: {formatRM(depOS)}
+                                          </span>
+                                          <span
+                                            className={
+                                              regOS > 0.009
+                                                ? 'font-semibold text-amber-800'
+                                                : 'text-slate-400'
+                                            }
+                                          >
+                                            Reg. O/S: {formatRM(regOS)}
+                                          </span>
+                                        </div>
+                                      </div>
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* AI Proof of Payment Upload & Scanner */}
+                    <div className="lg:col-span-5">
+                      <span className="block text-xs sm:text-sm font-medium text-slate-700 mb-1.5">
+                        Proof of Payment
+                      </span>
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 sm:p-4 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-slate-800">
+                            <Sparkles className="w-3.5 h-3.5 text-blue-900 shrink-0" />
+                            <span>AI Receipt Auto-Fill</span>
+                          </span>
+                          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer whitespace-nowrap shrink-0">
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>{proofImageData ? 'Replace Slip' : 'Upload Slip Image'}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="sr-only"
+                              disabled={scanningProof}
+                              onChange={(e) => void handleProofFileSelected(e, true)}
+                            />
+                          </label>
+                        </div>
+
+                        {!scanningProof && !aiScanInfo && !proofImageData && (
+                          <p className="text-[11px] sm:text-xs text-slate-500">
+                            Upload a DuitNow / bank transfer slip to auto-extract amount, date, and reference number.
+                          </p>
+                        )}
+
+                        {scanningProof && (
+                          <div className="flex items-center gap-2 text-xs text-blue-900 font-medium py-1">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>Compressing slip &amp; extracting receipt details with AI...</span>
+                          </div>
+                        )}
+
+                        {aiScanInfo && (
+                          <div
+                            className={`p-2.5 rounded-md border text-xs ${
+                              aiScanInfo.status === 'verified'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                : 'bg-amber-50 border-amber-200 text-amber-900'
+                            }`}
+                          >
+                            {aiScanInfo.message}
+                          </div>
+                        )}
+
+                        {proofImageData && (
+                          <div className="flex items-center justify-between gap-3 pt-1">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <img
+                                src={proofImageData}
+                                alt="Uploaded payment proof preview"
+                                className="w-12 h-12 object-cover rounded border border-slate-200 bg-white shrink-0"
+                              />
+                              <div className="text-xs text-slate-600 min-w-0">
+                                <p className="font-medium text-slate-800">
+                                  Compressed JPEG attached
+                                </p>
+                                <p className="truncate text-slate-500">
+                                  Saved securely with ledger record
+                                </p>
+                              </div>
+                            </div>
                             <button
                               type="button"
                               onClick={() => {
-                                setResidentSearchQuery('');
-                                setResidentDropdownOpen(true);
-                                residentSearchInputRef.current?.focus();
+                                setProofImageData(null);
+                                setAiScanInfo(null);
                               }}
-                              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
-                              aria-label="Clear resident search"
+                              className="text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer shrink-0"
                             >
-                              <X className="w-3.5 h-3.5" />
+                              Remove
                             </button>
-                          )}
-                        </div>
-
-                        {residentDropdownOpen && (
-                          <div className="absolute left-0 right-0 top-full mt-1 z-50 max-h-96 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl divide-y divide-slate-100">
-                            {filteredResidentsForModal.length === 0 ? (
-                              <div className="px-4 py-5 text-center text-xs text-slate-500">
-                                No matching residents found for &ldquo;{residentSearchQuery}&rdquo;.
-                              </div>
-                            ) : (
-                              filteredResidentsForModal.map((s) => {
-                                const b =
-                                  studentBillingMap.get(s.studentId) ||
-                                  calculateResidentBilling(s, payments);
-                                const depOS = Math.max(
-                                  0,
-                                  Math.round((b.expectedDeposit - b.depositPaid) * 100) /
-                                    100
-                                );
-                                const regOS = Math.max(
-                                  0,
-                                  Math.round(
-                                    (b.expectedRegistrationFee - b.registrationFeePaid) *
-                                      100
-                                  ) / 100
-                                );
-
-                                return (
-                                  <button
-                                    key={s.studentId}
-                                    type="button"
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={() => handleSelectResident(s)}
-                                    className="w-full text-left px-3.5 py-2.5 hover:bg-blue-50/70 transition-colors flex items-center justify-between gap-3 cursor-pointer"
-                                  >
-                                    <div className="min-w-0 flex-1">
-                                      <div className="flex flex-wrap items-center gap-1.5">
-                                        <span className="text-sm font-semibold text-slate-900 truncate">
-                                          {s.fullName}
-                                        </span>
-                                        <span className="text-xs font-mono text-slate-500">
-                                          {s.studentId}
-                                        </span>
-                                        {s.icNumber && (
-                                          <span className="text-[11px] font-mono text-slate-400">
-                                            · {s.icNumber}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                                        <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-slate-100 text-slate-700 border border-slate-200">
-                                          {s.assignedRoomId || 'Unassigned'}
-                                        </span>
-                                        <span
-                                          className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
-                                            s.status === 'Active'
-                                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                              : s.status === 'Checked-Out'
-                                                ? 'bg-slate-100 text-slate-600 border-slate-200'
-                                                : 'bg-red-50 text-red-700 border-red-200'
-                                          }`}
-                                        >
-                                          {s.status}
-                                        </span>
-                                      </div>
-                                    </div>
-
-                                    <div className="text-right shrink-0 font-mono text-[11px] tabular-nums space-y-0.5">
-                                      <div
-                                        className={
-                                          b.outstandingBalance > 0.009
-                                            ? 'font-semibold text-red-700'
-                                            : b.creditBalance > 0.009
-                                              ? 'font-semibold text-emerald-700'
-                                              : 'text-slate-500'
-                                        }
-                                      >
-                                        {b.creditBalance > 0.009 &&
-                                        b.outstandingBalance <= 0.009
-                                          ? `Adv. Credit: ${formatRM(b.creditBalance)}`
-                                          : `Rent O/S: ${formatRM(b.outstandingBalance)}`}
-                                      </div>
-                                      <div className="text-[10px] flex items-center justify-end gap-2">
-                                        <span
-                                          className={
-                                            depOS > 0.009
-                                              ? 'font-semibold text-amber-800'
-                                              : 'text-slate-400'
-                                          }
-                                        >
-                                          Dep. O/S: {formatRM(depOS)}
-                                        </span>
-                                        <span
-                                          className={
-                                            regOS > 0.009
-                                              ? 'font-semibold text-amber-800'
-                                              : 'text-slate-400'
-                                          }
-                                        >
-                                          Reg. O/S: {formatRM(regOS)}
-                                        </span>
-                                      </div>
-                                    </div>
-                                  </button>
-                                );
-                              })
-                            )}
                           </div>
                         )}
                       </div>
-                    )}
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Billing Month & Payment Type */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                     {recordMode === 'Bulk Arrears / Multi-Month Rent' ? (
                       <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                        <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                           Starting / Carry-Forward Month (YYYY-MM)
                         </label>
                         <input
@@ -1907,12 +1922,12 @@ export function PaymentsTab({
                           required
                           value={bulkStartingMonth}
                           onChange={(e) => setBulkStartingMonth(e.target.value)}
-                          className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          className="w-full px-3 py-2 text-xs sm:text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                         />
                       </div>
                     ) : (
                       <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                        <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                           {recordMode === 'Rent Refund' ||
                           recordMode === 'Deposit Refund'
                             ? 'Refunded Month (YYYY-MM)'
@@ -1934,12 +1949,12 @@ export function PaymentsTab({
                               populatePackageDefaults(activeModalStudent, nextYM);
                             }
                           }}
-                          className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                          className="w-full px-3 py-2 text-xs sm:text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                         />
                       </div>
                     )}
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                      <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                         Payment Type
                       </label>
                       <select
@@ -1947,7 +1962,7 @@ export function PaymentsTab({
                         onChange={(e) =>
                           handleRecordModeChange(e.target.value as RecordPaymentMode)
                         }
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                       >
                         {RECORD_PAYMENT_MODES.map((m) => (
                           <option key={m.value} value={m.value}>
@@ -1959,13 +1974,13 @@ export function PaymentsTab({
                   </div>
 
                   {recordMode === 'Rebate / Fee Waiver' && (
-                    <div className="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-900">
+                    <div className="p-3 sm:p-3.5 rounded-lg bg-indigo-50 border border-indigo-200 text-xs sm:text-sm text-indigo-900">
                       One-time waiver credits the resident&apos;s rent balance without adding to Cash/Bank collected totals.
                     </div>
                   )}
 
                   {recordMode === 'Rent Refund' && (
-                    <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 space-y-2 text-xs text-rose-900">
+                    <div className="p-3 sm:p-4 rounded-lg bg-rose-50 border border-rose-200 space-y-2 text-xs sm:text-sm text-rose-900">
                       <p className="font-medium">
                         Management-approved Monthly Rent Refund deducts the refunded amount from collected rent totals and monthly reports.
                       </p>
@@ -1985,36 +2000,36 @@ export function PaymentsTab({
 
                   {(recordMode === 'Deposit' ||
                     recordMode === 'Registration Fee') && (
-                    <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900">
+                    <div className="p-3 sm:p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs sm:text-sm text-blue-900">
                       Settled <strong>{recordMode}</strong> receipts automatically update the resident&apos;s upfront fee balance without counting toward Monthly Rent arrears.
                     </div>
                   )}
 
                   {recordMode === 'Deposit Refund' && (
-                    <div className="p-2.5 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-900">
+                    <div className="p-3 sm:p-3.5 rounded-lg bg-teal-50 border border-teal-200 text-xs sm:text-sm text-teal-900">
                       Deposit Refund records the return of security deposit and does not alter Monthly Rent Paid or Rent Outstanding Balance.
                     </div>
                   )}
 
                   {recordMode === 'First Registration Package' ? (
-                    <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-3.5 space-y-3">
+                    <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-3 sm:p-4 space-y-3">
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div>
-                          <p className="text-xs font-semibold text-slate-900">
+                          <p className="text-xs sm:text-sm font-semibold text-slate-900">
                             Combined First Registration Breakdown
                           </p>
-                          <p className="text-[11px] text-slate-500">
+                          <p className="text-[11px] sm:text-xs text-slate-500">
                             Saves non-zero portions as linked Deposit, Registration Fee, and Monthly Rent entries under one official receipt.
                           </p>
                         </div>
-                        <span className="font-mono text-xs font-bold text-blue-900 tabular-nums">
+                        <span className="font-mono text-xs sm:text-sm font-bold text-blue-900 tabular-nums">
                           Total: {formatRM(pkgCombinedTotal)}
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             Deposit Portion (RM)
                           </label>
                           <input
@@ -2024,11 +2039,11 @@ export function PaymentsTab({
                             step="0.01"
                             value={pkgDepositAmount}
                             onChange={(e) => setPkgDepositAmount(e.target.value)}
-                            className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           />
                         </div>
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             Registration Fee Portion (RM)
                           </label>
                           <input
@@ -2038,11 +2053,11 @@ export function PaymentsTab({
                             step="0.01"
                             value={pkgRegFeeAmount}
                             onChange={(e) => setPkgRegFeeAmount(e.target.value)}
-                            className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           />
                         </div>
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             First Month Rent Portion (RM)
                           </label>
                           <input
@@ -2054,20 +2069,20 @@ export function PaymentsTab({
                             onChange={(e) =>
                               setPkgFirstMonthRentAmount(e.target.value)
                             }
-                            className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           />
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center pt-1">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 items-end pt-1">
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             Payment Status
                           </label>
                           <select
                             value={status}
                             onChange={(e) => setStatus(e.target.value as PaymentStatus)}
-                            className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           >
                             {PAYMENT_STATUSES.map((st) => (
                               <option key={st} value={st}>
@@ -2076,21 +2091,21 @@ export function PaymentsTab({
                             ))}
                           </select>
                         </div>
-                        <div className="bg-white border border-blue-200 rounded-lg px-3.5 py-2 flex items-center justify-between">
-                          <span className="text-xs font-semibold text-slate-700">
+                        <div className="bg-white border border-blue-200 rounded-lg px-3.5 py-2 flex items-center justify-between gap-2">
+                          <span className="text-xs sm:text-sm font-semibold text-slate-700">
                             Total Combined Receipt Amount
                           </span>
-                          <span className="font-mono text-base font-bold text-blue-900 tabular-nums">
+                          <span className="font-mono text-sm sm:text-base font-bold text-blue-900 tabular-nums">
                             {formatRM(pkgCombinedTotal)}
                           </span>
                         </div>
                       </div>
                     </div>
                   ) : recordMode === 'Bulk Arrears / Multi-Month Rent' ? (
-                    <div className="space-y-3">
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="space-y-3 sm:space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             Lump-Sum Amount (RM) <span className="text-red-600">*</span>
                           </label>
                           <input
@@ -2102,11 +2117,11 @@ export function PaymentsTab({
                             value={bulkLumpSumAmount}
                             onChange={(e) => setBulkLumpSumAmount(e.target.value)}
                             placeholder="e.g. 750.00"
-                            className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           />
                         </div>
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             Official Receipt No.
                           </label>
                           <input
@@ -2115,17 +2130,17 @@ export function PaymentsTab({
                             value={bulkReceiptNo}
                             onChange={(e) => setBulkReceiptNo(e.target.value)}
                             placeholder="Auto-generated if blank"
-                            className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           />
                         </div>
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             Payment Status
                           </label>
                           <select
                             value={status}
                             onChange={(e) => setStatus(e.target.value as PaymentStatus)}
-                            className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           >
                             {PAYMENT_STATUSES.map((st) => (
                               <option key={st} value={st}>
@@ -2137,26 +2152,26 @@ export function PaymentsTab({
                       </div>
 
                       {bulkAllocationPreview ? (
-                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:p-4 space-y-2.5">
                           <div className="flex items-center justify-between gap-2 flex-wrap">
                             <div>
-                              <p className="text-xs font-semibold text-slate-900">
+                              <p className="text-xs sm:text-sm font-semibold text-slate-900">
                                 Receipt Allocation Preview (Oldest-First FIFO)
                               </p>
-                              <p className="text-[11px] text-slate-500 tabular-nums">
+                              <p className="text-[11px] sm:text-xs text-slate-500 tabular-nums">
                                 Open Arrears: {formatRM(bulkAllocationPreview.totalOpenArrearsBefore)} · Cleared: {formatRM(bulkAllocationPreview.arrearsClearedTotal)}
                                 {bulkAllocationPreview.carryForwardTotal > 0.009
                                   ? ` · Carry-Forward Credit: ${formatRM(bulkAllocationPreview.carryForwardTotal)}`
                                   : ''}
                               </p>
                             </div>
-                            <span className="font-mono text-xs font-bold text-blue-900 tabular-nums">
+                            <span className="font-mono text-xs sm:text-sm font-bold text-blue-900 tabular-nums">
                               Total: {formatRM(bulkAllocationPreview.totalAllocated)}
                             </span>
                           </div>
 
                           {bulkAllocationPreview.items.length === 0 ? (
-                            <p className="text-xs text-slate-500">
+                            <p className="text-xs sm:text-sm text-slate-500">
                               Enter a Lump-Sum Amount above RM 0.00 to preview month-by-month FIFO allocation.
                             </p>
                           ) : (
@@ -2164,7 +2179,7 @@ export function PaymentsTab({
                               {bulkAllocationPreview.items.map((item) => (
                                 <div
                                   key={item.month}
-                                  className="px-3 py-2 flex items-center justify-between gap-3 text-xs"
+                                  className="px-3 sm:px-4 py-2 flex items-center justify-between gap-3 text-xs sm:text-sm"
                                 >
                                   <div className="flex items-center gap-2 min-w-0">
                                     <span className="font-mono font-semibold text-slate-900">
@@ -2196,16 +2211,16 @@ export function PaymentsTab({
                           )}
                         </div>
                       ) : (
-                        <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                        <div className="p-3 sm:p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-600">
                           Select a resident above to preview oldest-first FIFO arrears allocation and next-month carry-forward.
                         </div>
                       )}
                     </div>
                   ) : (
                     <>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             {recordMode === 'Rent Refund' ||
                             recordMode === 'Deposit Refund'
                               ? 'Refund Amount (RM)'
@@ -2219,17 +2234,17 @@ export function PaymentsTab({
                             step="0.01"
                             value={amount}
                             onChange={(e) => setAmount(e.target.value)}
-                            className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           />
                         </div>
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                             Payment Status
                           </label>
                           <select
                             value={status}
                             onChange={(e) => setStatus(e.target.value as PaymentStatus)}
-                            className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                           >
                             {PAYMENT_STATUSES.map((st) => (
                               <option key={st} value={st}>
@@ -2242,13 +2257,13 @@ export function PaymentsTab({
 
                       {installmentPreview && (
                         <div
-                          className={`p-3 rounded-lg border text-xs space-y-1 ${
+                          className={`p-3 sm:p-3.5 rounded-lg border text-xs sm:text-sm space-y-1 ${
                             installmentPreview.isFullSettlement
                               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                               : 'bg-amber-50 border-amber-200 text-amber-900'
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-2 font-semibold">
+                          <div className="flex items-center justify-between gap-2 flex-wrap font-semibold">
                             <span>
                               {installmentPreview.remainingBeforeEntry <= 0.009
                                 ? `${billingMonth} Already Settled`
@@ -2276,15 +2291,16 @@ export function PaymentsTab({
                     </>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Payment Method, Date & Reference No. */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                      <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                         Payment Method
                       </label>
                       <select
                         value={paymentMethod}
                         onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                       >
                         {PAYMENT_METHODS.map((m) => (
                           <option key={m} value={m}>
@@ -2294,7 +2310,7 @@ export function PaymentsTab({
                       </select>
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                      <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                         {recordMode === 'Rent Refund' ||
                         recordMode === 'Deposit Refund'
                           ? 'Refund Date'
@@ -2305,36 +2321,35 @@ export function PaymentsTab({
                         required
                         value={paymentDate}
                         onChange={(e) => setPaymentDate(e.target.value)}
-                        className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        className="w-full px-3 py-2 text-xs sm:text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 lg:col-span-1">
+                      <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
+                        {recordMode === 'Rent Refund' ||
+                        recordMode === 'Deposit Refund'
+                          ? 'Voucher / Reference No.'
+                          : 'Bank Reference No.'}
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={64}
+                        value={bankRefNo}
+                        onChange={(e) => setBankRefNo(e.target.value)}
+                        placeholder={
+                          recordMode === 'Rent Refund'
+                            ? 'e.g. PV-REFUND-202611'
+                            : recordMode === 'Deposit Refund'
+                              ? 'e.g. PV-DEP-202611'
+                              : 'e.g. DUITNOW-20261118-01'
+                        }
+                        className="w-full px-3 py-2 text-xs sm:text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                       />
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      {recordMode === 'Rent Refund' ||
-                      recordMode === 'Deposit Refund'
-                        ? 'Voucher / Reference No.'
-                        : 'Bank Reference No.'}
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={64}
-                      value={bankRefNo}
-                      onChange={(e) => setBankRefNo(e.target.value)}
-                      placeholder={
-                        recordMode === 'Rent Refund'
-                          ? 'e.g. PV-REFUND-202611'
-                          : recordMode === 'Deposit Refund'
-                            ? 'e.g. PV-DEP-202611'
-                            : 'e.g. DUITNOW-20261118-01'
-                      }
-                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                    <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
                       {recordMode === 'Rent Refund'
                         ? 'Management Approval Notes'
                         : recordMode === 'Deposit Refund'
@@ -2357,24 +2372,24 @@ export function PaymentsTab({
                                 ? 'e.g. Check-in registration package settlement'
                                 : 'Optional receipt notes or waiver justification'
                       }
-                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                      className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                     />
                   </div>
                 </div>
 
                 {/* Pinned Footer */}
-                <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-100 bg-slate-50/50 flex items-center justify-end gap-3">
+                <div className="shrink-0 px-3 sm:px-5 lg:px-6 py-3 sm:py-3.5 border-t border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-end gap-2.5 sm:gap-3">
                   <button
                     type="button"
                     onClick={() => setShowAddModal(false)}
-                    className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                    className="px-4 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="px-4 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer"
+                    className="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
                   >
                     {submitting
                       ? 'Recording...'

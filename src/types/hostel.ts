@@ -355,6 +355,7 @@ export interface MonthlyLedgerRow {
   balance: number; // expected - paid (> 0 owed, < 0 credit)
   status: MonthlyLedgerStatus;
   isAdvanceMonth: boolean;
+  advanceCredit?: number;
 }
 
 export interface UnpaidMonthsSummary {

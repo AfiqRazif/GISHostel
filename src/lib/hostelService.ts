@@ -2868,7 +2868,6 @@ export function getStudentMonthlyLedger(
       roomId: string;
       hostelLocation: ResidentHostelLocation;
       rawExpected: number;
-      isAdvanceMonth: boolean;
     }
   >();
 
@@ -2892,7 +2891,6 @@ export function getStudentMonthlyLedger(
             ? seg.hostelLocation
             : student.hostelLocation || 'Unassigned',
         rawExpected: Math.max(0, round2(expectedForMonth)),
-        isAdvanceMonth: false,
       });
     }
   }
@@ -2906,93 +2904,203 @@ export function getStudentMonthlyLedger(
         roomId: student.assignedRoomId || '',
         hostelLocation: student.hostelLocation || 'Unassigned',
         rawExpected: Math.max(0, round2(billing.firstMonthCharge)),
-        isAdvanceMonth: false,
       });
     }
   }
 
-  const studentRentPayments = payments.filter(
-    (p) =>
-      p.studentId === student.studentId &&
-      MONTH_REGEX.test(p.billingMonth || '') &&
-      isSettledPaymentStatus(p.status) &&
-      (isRentCreditType(p.paymentType) || p.paymentType === 'Rent Refund')
-  );
-
-  for (const p of studentRentPayments) {
-    if (!monthMap.has(p.billingMonth)) {
-      monthMap.set(p.billingMonth, {
-        roomId: p.roomId || student.assignedRoomId || '',
-        hostelLocation:
-          p.hostelLocation && p.hostelLocation !== 'Unassigned'
-            ? p.hostelLocation
-            : student.hostelLocation || 'Unassigned',
-        rawExpected: 0,
-        isAdvanceMonth: true,
-      });
-    }
-  }
-
-  const sortedMonths = Array.from(monthMap.keys()).sort((a, b) =>
+  const sortedStayMonths = Array.from(monthMap.keys()).sort((a, b) =>
     a.localeCompare(b)
   );
 
-  return sortedMonths.map((ym) => {
+  // Gather all settled Monthly Rent, Rebate / Fee Waiver, and Rent Refund entries for this resident
+  const studentRentCreditEntries = payments
+    .filter(
+      (p) =>
+        p.studentId === student.studentId &&
+        isSettledPaymentStatus(p.status) &&
+        isRentCreditType(p.paymentType)
+    )
+    .sort((a, b) => {
+      const mCmp = (a.billingMonth || '').localeCompare(b.billingMonth || '');
+      if (mCmp !== 0) return mCmp;
+      const dCmp = (a.paymentDate || '').localeCompare(b.paymentDate || '');
+      if (dCmp !== 0) return dCmp;
+      return getPaymentReceiptNo(a).localeCompare(getPaymentReceiptNo(b));
+    });
+
+  const studentRefundEntries = payments.filter(
+    (p) =>
+      p.studentId === student.studentId &&
+      p.paymentType === 'Rent Refund' &&
+      isSettledPaymentStatus(p.status)
+  );
+
+  const grossMonthlyRentPaid = round2(
+    studentRentCreditEntries
+      .filter((p) => p.paymentType === 'Monthly Rent')
+      .reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+  );
+  const totalRentRefunded = round2(
+    studentRefundEntries.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+  );
+  const totalNetRentPaid = Math.max(
+    0,
+    round2(grossMonthlyRentPaid - totalRentRefunded)
+  );
+  const rebateWaiversTotal = round2(
+    studentRentCreditEntries
+      .filter((p) => p.paymentType === 'Rebate / Fee Waiver')
+      .reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+  );
+  // FIFO credit pool matches calculateStudentBilling.totalRentCredited to the exact sen
+  const totalRentCreditPool = Math.max(
+    0,
+    round2(totalNetRentPaid + rebateWaiversTotal)
+  );
+
+  // Compute each active stay month's expected charge (after proration, rebates, and leniency waivers)
+  const monthExpectedList = sortedStayMonths.map((ym) => {
     const meta = monthMap.get(ym)!;
-    const monthCreditEntries = studentRentPayments.filter(
-      (p) => p.billingMonth === ym && isRentCreditType(p.paymentType)
+    const monthRefunds = studentRefundEntries.filter(
+      (p) => p.billingMonth === ym
     );
-    const monthRefundEntries = studentRentPayments.filter(
-      (p) => p.billingMonth === ym && p.paymentType === 'Rent Refund'
-    );
-
     const monthWaived = round2(
-      monthRefundEntries.reduce(
-        (sum, p) => sum + getRentRefundWaivedAmount(p),
-        0
-      )
+      monthRefunds.reduce((sum, p) => sum + getRentRefundWaivedAmount(p), 0)
     );
-    const monthRefunded = round2(
-      monthRefundEntries.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
-    );
-    const expected = Math.max(0, round2(meta.rawExpected - monthWaived));
-    const grossPaid = round2(
-      monthCreditEntries.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
-    );
-    const paid = Math.max(0, round2(grossPaid - monthRefunded));
-    const balance = round2(expected - paid);
+    return {
+      month: ym,
+      roomId: meta.roomId,
+      hostelLocation: meta.hostelLocation,
+      expected: Math.max(0, round2(meta.rawExpected - monthWaived)),
+      refundRefs: monthRefunds
+        .map((p) => getPaymentReceiptNo(p))
+        .filter(Boolean),
+    };
+  });
 
-    const refSet = new Set<string>();
-    for (const p of [...monthCreditEntries, ...monthRefundEntries]) {
-      const r = getPaymentReceiptNo(p);
-      if (r) refSet.add(r);
+  // Reconcile any unapplied leniency waiver (e.g., cross-month refund waiver or legacy student.rentRefundWaiver)
+  const expectedSumAfterMonthWaiver = round2(
+    monthExpectedList.reduce((sum, m) => sum + m.expected, 0)
+  );
+  if (expectedSumAfterMonthWaiver > billing.totalExpectedRent + 0.001) {
+    let extraWaiver = round2(
+      expectedSumAfterMonthWaiver - billing.totalExpectedRent
+    );
+    for (
+      let i = monthExpectedList.length - 1;
+      i >= 0 && extraWaiver > 0.001;
+      i--
+    ) {
+      const deduct = Math.min(monthExpectedList[i].expected, extraWaiver);
+      monthExpectedList[i].expected = Math.max(
+        0,
+        round2(monthExpectedList[i].expected - deduct)
+      );
+      extraWaiver = round2(extraWaiver - deduct);
+    }
+  }
+
+  // Chronological FIFO allocation from oldest month first
+  let remainingPaidPool = totalRentCreditPool;
+
+  // Build ordered credit chunks (capped at net pool) so cleared months show their paying receipt refs
+  let attrPoolRemaining = totalRentCreditPool;
+  const creditChunks: Array<{ receiptNo: string; remaining: number }> = [];
+  for (const p of studentRentCreditEntries) {
+    if (attrPoolRemaining <= 0.001) break;
+    const amt = Math.max(0, round2(Number(p.amount) || 0));
+    if (amt <= 0.001) continue;
+    const usable = Math.min(amt, attrPoolRemaining);
+    creditChunks.push({
+      receiptNo: getPaymentReceiptNo(p),
+      remaining: usable,
+    });
+    attrPoolRemaining = round2(attrPoolRemaining - usable);
+  }
+  let chunkIdx = 0;
+
+  const rows: MonthlyLedgerRow[] = monthExpectedList.map((item) => {
+    const allocatedPaid = round2(Math.min(item.expected, remainingPaidPool));
+    remainingPaidPool = Math.max(0, round2(remainingPaidPool - allocatedPaid));
+    const balance = Math.max(0, round2(item.expected - allocatedPaid));
+
+    const refSet = new Set<string>(item.refundRefs);
+    let needForRefs = allocatedPaid;
+    while (needForRefs > 0.001 && chunkIdx < creditChunks.length) {
+      const chunk = creditChunks[chunkIdx];
+      if (chunk.remaining <= 0.001) {
+        chunkIdx += 1;
+        continue;
+      }
+      if (chunk.receiptNo) {
+        refSet.add(chunk.receiptNo);
+      }
+      const take = Math.min(needForRefs, chunk.remaining);
+      chunk.remaining = round2(chunk.remaining - take);
+      needForRefs = round2(needForRefs - take);
+      if (chunk.remaining <= 0.001) {
+        chunkIdx += 1;
+      }
     }
 
     let status: MonthlyLedgerStatus;
-    if (paid > expected + 0.009) {
-      status = 'Credit';
-    } else if (expected <= 0.009) {
+    if (balance <= 0.001) {
       status = 'Paid';
-    } else if (balance <= 0.009) {
-      status = 'Paid';
-    } else if (paid > 0.009) {
+    } else if (allocatedPaid > 0.001) {
       status = 'Partial';
     } else {
       status = 'Unpaid';
     }
 
     return {
-      month: ym,
-      roomId: meta.roomId,
-      hostelLocation: meta.hostelLocation,
-      expected,
-      paid,
+      month: item.month,
+      roomId: item.roomId,
+      hostelLocation: item.hostelLocation,
+      expected: item.expected,
+      paid: allocatedPaid,
       receiptRefs: Array.from(refSet),
       balance,
       status,
-      isAdvanceMonth: meta.isAdvanceMonth,
+      isAdvanceMonth: false,
     };
   });
+
+  // Attach any surplus credit remaining after clearing all active stay months as carry-forward advanceCredit
+  if (remainingPaidPool > 0.009) {
+    const advanceCredit = round2(remainingPaidPool);
+    const lastBilledYM =
+      rows.length > 0
+        ? rows[rows.length - 1].month
+        : DATE_REGEX.test(student.checkInDate)
+          ? student.checkInDate.slice(0, 7)
+          : asOfDate.slice(0, 7);
+    const nextYM =
+      rows.length > 0 ? addMonthsYM(lastBilledYM, 1) : lastBilledYM;
+
+    const carryRefs = new Set<string>();
+    while (chunkIdx < creditChunks.length) {
+      const chunk = creditChunks[chunkIdx];
+      if (chunk.remaining > 0.001 && chunk.receiptNo) {
+        carryRefs.add(chunk.receiptNo);
+      }
+      chunkIdx += 1;
+    }
+
+    rows.push({
+      month: nextYM,
+      roomId: student.assignedRoomId || '',
+      hostelLocation: student.hostelLocation || 'Unassigned',
+      expected: 0,
+      paid: advanceCredit,
+      receiptRefs: Array.from(carryRefs),
+      balance: -advanceCredit,
+      status: 'Credit',
+      isAdvanceMonth: true,
+      advanceCredit,
+    });
+  }
+
+  return rows;
 }
 
 export function summarizeUnpaidMonths(
@@ -3130,17 +3238,36 @@ export function computeBulkArrearsAllocation(
             1
           );
 
-    const existingPaidByMonth = new Map<string, number>();
-    for (const r of ledger) {
-      existingPaidByMonth.set(r.month, r.paid);
-    }
-
     const monthlyCapacity =
       billing.effectiveMonthlyFee > 0.009
         ? billing.effectiveMonthlyFee
         : billing.standardRoomRate > 0.009
           ? billing.standardRoomRate
           : 0;
+
+    // Distribute any existing advanceCredit forward month-by-month starting after latestBilledYM
+    let existingAdvancePool = round2(
+      ledger
+        .filter((r) => r.isAdvanceMonth)
+        .reduce((sum, r) => sum + (r.advanceCredit ?? r.paid), 0)
+    );
+    const existingPaidByMonth = new Map<string, number>();
+    if (existingAdvancePool > 0.009 && monthlyCapacity > 0.009) {
+      let advCursor = addMonthsYM(latestBilledYM, 1);
+      let advGuard = 0;
+      while (existingAdvancePool > 0.009 && advGuard < 24) {
+        const slice = Math.min(monthlyCapacity, existingAdvancePool);
+        existingPaidByMonth.set(advCursor, round2(slice));
+        existingAdvancePool = round2(existingAdvancePool - slice);
+        advCursor = addMonthsYM(advCursor, 1);
+        advGuard += 1;
+      }
+    } else if (existingAdvancePool > 0.009) {
+      existingPaidByMonth.set(
+        addMonthsYM(latestBilledYM, 1),
+        existingAdvancePool
+      );
+    }
 
     let guard = 0;
     while (remaining > 0.009 && guard < 24) {

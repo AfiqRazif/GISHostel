@@ -5332,6 +5332,11 @@ export function StudentsTab({
                               <span className="text-slate-400 font-normal">
                                 ({row.month})
                               </span>
+                              {row.isAdvanceMonth && (
+                                <span className="ml-1.5 font-sans text-[10px] font-semibold text-blue-900">
+                                  (Advance Credit)
+                                </span>
+                              )}
                             </td>
                             <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
                               {row.roomId || 'Unassigned'}

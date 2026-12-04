@@ -1173,35 +1173,35 @@ export function ReportsTab({
     const checkedOutRows = [
       makeBucket(
         'co-mia',
-        'Checked-Out — MIA (Missing in Action)',
+        'MIA (Missing in Action)',
         miaCount,
         miaArrears,
         'red'
       ),
       makeBucket(
         'co-quit',
-        'Checked-Out — Quit Studies',
+        'Quit Studies',
         quitCount,
         quitArrears,
         'orange'
       ),
       makeBucket(
         'co-ended',
-        'Checked-Out — Ended Studies',
+        'Ended Studies',
         endedCount,
         endedArrears,
         'slate'
       ),
       makeBucket(
         'co-moving',
-        'Checked-Out — Active (Moving Out)',
+        'Active — Moving Out',
         movingOutCount,
         movingOutArrears,
         'blue'
       ),
       makeBucket(
         'co-other',
-        'Checked-Out — Other / Unspecified',
+        'Other / Unspecified',
         otherCount,
         otherArrears,
         'amber'
@@ -1210,7 +1210,7 @@ export function ReportsTab({
 
     const checkedOutSubtotal = makeBucket(
       'co-subtotal',
-      'Checked-Out Subtotal',
+      'Checked-Out Residents (Subtotal)',
       checkedOutCount,
       checkedOutArrears,
       'slate'
@@ -1626,35 +1626,25 @@ export function ReportsTab({
 
     const defActiveRow = makeDefBucket(
       'active',
-      'Active Residents',
+      'Active Residents (In Hostel)',
       activeCount,
       activeArrears
     );
     const defCheckedOutRows = [
-      makeDefBucket('co-mia', 'Checked-Out — MIA', miaCount, miaArrears),
-      makeDefBucket(
-        'co-quit',
-        'Checked-Out — Quit Studies',
-        quitCount,
-        quitArrears
-      ),
-      makeDefBucket(
-        'co-ended',
-        'Checked-Out — Ended Studies',
-        endedCount,
-        endedArrears
-      ),
+      makeDefBucket('co-mia', 'MIA (Missing in Action)', miaCount, miaArrears),
+      makeDefBucket('co-quit', 'Quit Studies', quitCount, quitArrears),
+      makeDefBucket('co-ended', 'Ended Studies', endedCount, endedArrears),
       makeDefBucket(
         'co-moving',
-        'Checked-Out — Active Moving Out',
+        'Active — Moving Out',
         movingOutCount,
         movingOutArrears
       ),
-      makeDefBucket('co-other', 'Checked-Out — Other', otherCount, otherArrears),
+      makeDefBucket('co-other', 'Other / Unspecified', otherCount, otherArrears),
     ];
     const defCheckedOutSubtotal = makeDefBucket(
       'co-subtotal',
-      'Checked-Out Subtotal',
+      'Checked-Out Residents (Subtotal)',
       checkedOutCount,
       checkedOutArrears
     );
@@ -2162,18 +2152,18 @@ export function ReportsTab({
         defaulterBreakdown.activeRow.arrears,
         `${defaulterBreakdown.activeRow.sharePct.toFixed(1)}%`,
       ],
-      ...defaulterBreakdown.checkedOutRows.map((row) => [
-        row.label,
-        row.count,
-        row.arrears,
-        `${row.sharePct.toFixed(1)}%`,
-      ]),
       [
         defaulterBreakdown.checkedOutSubtotal.label,
         defaulterBreakdown.checkedOutSubtotal.count,
         defaulterBreakdown.checkedOutSubtotal.arrears,
         `${defaulterBreakdown.checkedOutSubtotal.sharePct.toFixed(1)}%`,
       ],
+      ...defaulterBreakdown.checkedOutRows.map((row) => [
+        `    ↳ ${row.label}`,
+        row.count,
+        row.arrears,
+        `${row.sharePct.toFixed(1)}%`,
+      ]),
       ...(defaulterBreakdown.suspendedRow.count > 0
         ? [
             [
@@ -2557,18 +2547,18 @@ export function ReportsTab({
         arrears.activeRow.arrears,
         `${arrears.activeRow.sharePct.toFixed(1)}%`,
       ],
-      ...arrears.checkedOutRows.map((row) => [
-        row.label,
-        row.count,
-        row.arrears,
-        `${row.sharePct.toFixed(1)}%`,
-      ]),
       [
         arrears.checkedOutSubtotal.label,
         arrears.checkedOutSubtotal.count,
         arrears.checkedOutSubtotal.arrears,
         `${arrears.checkedOutSubtotal.sharePct.toFixed(1)}%`,
       ],
+      ...arrears.checkedOutRows.map((row) => [
+        `    ↳ ${row.label}`,
+        row.count,
+        row.arrears,
+        `${row.sharePct.toFixed(1)}%`,
+      ]),
       ...(arrears.suspendedRow.count > 0
         ? [
             [
@@ -3617,35 +3607,21 @@ export function ReportsTab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                <tr>
-                  <td className="px-2 py-1 font-medium text-slate-900">
+                <tr className="bg-slate-100 font-semibold text-slate-900 border-b border-slate-300">
+                  <td className="px-2 py-1">
                     {managementSummary.arrears.activeRow.label}
                   </td>
                   <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {managementSummary.arrears.activeRow.count}
                   </td>
-                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {formatRM(managementSummary.arrears.activeRow.arrears)}
                   </td>
                   <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {managementSummary.arrears.activeRow.sharePct.toFixed(1)}%
                   </td>
                 </tr>
-                {managementSummary.arrears.checkedOutRows.map((row) => (
-                  <tr key={row.key}>
-                    <td className="px-2 py-1 text-slate-800">{row.label}</td>
-                    <td className="px-2 py-1 text-right font-mono tabular-nums">
-                      {row.count}
-                    </td>
-                    <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
-                      {formatRM(row.arrears)}
-                    </td>
-                    <td className="px-2 py-1 text-right font-mono tabular-nums">
-                      {row.sharePct.toFixed(1)}%
-                    </td>
-                  </tr>
-                ))}
-                <tr className="bg-slate-100 border-t border-slate-400 font-bold text-slate-900">
+                <tr className="bg-slate-100 font-semibold text-slate-900 border-b border-slate-300">
                   <td className="px-2 py-1">
                     {managementSummary.arrears.checkedOutSubtotal.label}
                   </td>
@@ -3659,15 +3635,37 @@ export function ReportsTab({
                     {managementSummary.arrears.checkedOutSubtotal.sharePct.toFixed(1)}%
                   </td>
                 </tr>
+                {managementSummary.arrears.checkedOutRows.map((row) => (
+                  <tr key={row.key} className="bg-white">
+                    <td className="pl-6 pr-2 py-0.5 text-[9px] text-slate-600">
+                      <span
+                        className="text-slate-400 font-mono mr-1.5 select-none"
+                        aria-hidden="true"
+                      >
+                        ↳
+                      </span>
+                      <span>{row.label}</span>
+                    </td>
+                    <td className="px-2 py-0.5 text-right font-mono tabular-nums text-[9px] text-slate-600">
+                      {row.count}
+                    </td>
+                    <td className="px-2 py-0.5 text-right font-mono tabular-nums text-[9px] text-slate-700">
+                      {formatRM(row.arrears)}
+                    </td>
+                    <td className="px-2 py-0.5 text-right font-mono tabular-nums text-[9px] text-slate-600">
+                      {row.sharePct.toFixed(1)}%
+                    </td>
+                  </tr>
+                ))}
                 {managementSummary.arrears.suspendedRow.count > 0 && (
-                  <tr>
-                    <td className="px-2 py-1 text-slate-800">
+                  <tr className="bg-slate-100 font-semibold text-slate-900 border-t border-slate-300">
+                    <td className="px-2 py-1">
                       {managementSummary.arrears.suspendedRow.label}
                     </td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">
                       {managementSummary.arrears.suspendedRow.count}
                     </td>
-                    <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
+                    <td className="px-2 py-1 text-right font-mono tabular-nums">
                       {formatRM(managementSummary.arrears.suspendedRow.arrears)}
                     </td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">
@@ -4169,14 +4167,14 @@ export function ReportsTab({
                       blue: 'bg-blue-700',
                       amber: 'bg-amber-500',
                     };
-                    const renderCategoryRow = (
+                    const renderPrimaryRow = (
                       item: typeof defaulterBreakdown.activeRow
                     ) => (
                       <tr
                         key={item.key}
-                        className="hover:bg-slate-50/70 transition-colors"
+                        className="bg-slate-100 font-semibold text-slate-900 border-b border-slate-200 print:bg-slate-100"
                       >
-                        <td className="px-4 py-2 font-medium text-slate-800 print:px-2 print:py-1">
+                        <td className="px-4 py-2 print:px-2 print:py-1">
                           <span className="inline-flex items-center gap-2">
                             <span
                               className={`w-2 h-2 rounded-full shrink-0 ${dotColorMap[item.tone]}`}
@@ -4185,19 +4183,53 @@ export function ReportsTab({
                             <span>{item.label}</span>
                           </span>
                         </td>
-                        <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-800 print:px-2 print:py-1">
+                        <td className="px-4 py-2 text-right font-mono tabular-nums print:px-2 print:py-1">
+                          {item.count}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
+                          {formatRM(item.arrears)}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
+                          {item.sharePct.toFixed(1)}%
+                        </td>
+                      </tr>
+                    );
+
+                    const renderBreakdownSubRow = (
+                      item: typeof defaulterBreakdown.activeRow
+                    ) => (
+                      <tr
+                        key={item.key}
+                        className="bg-white hover:bg-slate-50/70 transition-colors"
+                      >
+                        <td className="pl-8 pr-4 py-1.5 text-xs text-slate-600 print:pl-5 print:pr-2 print:py-1 print:text-[9px]">
+                          <span className="inline-flex items-center gap-2">
+                            <span
+                              className="text-slate-400 font-mono select-none"
+                              aria-hidden="true"
+                            >
+                              ↳
+                            </span>
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColorMap[item.tone]}`}
+                              aria-hidden="true"
+                            />
+                            <span>{item.label}</span>
+                          </span>
+                        </td>
+                        <td className="px-4 py-1.5 text-right font-mono tabular-nums text-xs text-slate-600 print:px-2 print:py-1 print:text-[9px]">
                           {item.count}
                         </td>
                         <td
-                          className={`px-4 py-2 text-right font-mono font-semibold tabular-nums whitespace-nowrap print:px-2 print:py-1 ${
+                          className={`px-4 py-1.5 text-right font-mono tabular-nums text-xs whitespace-nowrap print:px-2 print:py-1 print:text-[9px] ${
                             item.arrears > 0.009
-                              ? 'text-slate-900'
+                              ? 'text-slate-700 font-medium'
                               : 'text-slate-400'
                           }`}
                         >
                           {formatRM(item.arrears)}
                         </td>
-                        <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap print:px-2 print:py-1">
+                        <td className="px-4 py-1.5 text-right font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap print:px-2 print:py-1 print:text-[9px]">
                           {item.sharePct.toFixed(1)}%
                         </td>
                       </tr>
@@ -4205,43 +4237,13 @@ export function ReportsTab({
 
                     return (
                       <>
-                        <tr className="bg-slate-100/90 border-b border-slate-300 font-bold text-slate-900 print:bg-slate-100">
-                          <td className="px-4 py-2 print:px-2 print:py-1">
-                            <span className="inline-flex items-center gap-2">
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${dotColorMap[defaulterBreakdown.activeRow.tone]}`}
-                                aria-hidden="true"
-                              />
-                              <span>{defaulterBreakdown.activeRow.label}</span>
-                            </span>
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono tabular-nums print:px-2 print:py-1">
-                            {defaulterBreakdown.activeRow.count}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
-                            {formatRM(defaulterBreakdown.activeRow.arrears)}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
-                            {defaulterBreakdown.activeRow.sharePct.toFixed(1)}%
-                          </td>
-                        </tr>
-                        {defaulterBreakdown.checkedOutRows.map(renderCategoryRow)}
-                        <tr className="bg-slate-100/90 border-t border-slate-300 font-bold text-slate-900 print:bg-slate-100">
-                          <td className="px-4 py-2 print:px-2 print:py-1">
-                            {defaulterBreakdown.checkedOutSubtotal.label}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono tabular-nums print:px-2 print:py-1">
-                            {defaulterBreakdown.checkedOutSubtotal.count}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
-                            {formatRM(defaulterBreakdown.checkedOutSubtotal.arrears)}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
-                            {defaulterBreakdown.checkedOutSubtotal.sharePct.toFixed(1)}%
-                          </td>
-                        </tr>
+                        {renderPrimaryRow(defaulterBreakdown.activeRow)}
+                        {renderPrimaryRow(defaulterBreakdown.checkedOutSubtotal)}
+                        {defaulterBreakdown.checkedOutRows.map(
+                          renderBreakdownSubRow
+                        )}
                         {defaulterBreakdown.suspendedRow.count > 0 &&
-                          renderCategoryRow(defaulterBreakdown.suspendedRow)}
+                          renderPrimaryRow(defaulterBreakdown.suspendedRow)}
                       </>
                     );
                   })()}

@@ -44,6 +44,7 @@ import {
   UpfrontFeeStatus,
 } from '../types/hostel';
 import {
+  computeUnitCapacities,
   getStudentMonthlyLedger,
   summarizeUnpaidMonths,
 } from '../lib/hostelService';
@@ -901,6 +902,7 @@ export function ReportsTab({
         : 0;
 
     return {
+      allUnitRows,
       jatiRows,
       nsqRows,
       jatiTotals,
@@ -1433,7 +1435,116 @@ export function ReportsTab({
             ? 'Nilai_Square'
             : 'Unassigned';
 
-    // Section 1: Cumulative Arrears & Defaulters Summary (by Resident Status & Check-Out Reason)
+    // Section 1: Hostel Rental Collection & Occupancy Summary
+    const shortTitleMonths = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    const activeOperatingMonthsText =
+      visibleMonthIndices.length === 0
+        ? `0 Months (${effectiveSelectedYear} Pre-Operation)`
+        : visibleMonthIndices.length === 1
+          ? `1 Month (${shortTitleMonths[visibleMonthIndices[0]]} ${effectiveSelectedYear})`
+          : `${visibleMonthIndices.length} Months (${shortTitleMonths[visibleMonthIndices[0]]} – ${shortTitleMonths[visibleMonthIndices[visibleMonthIndices.length - 1]]} ${effectiveSelectedYear})`;
+
+    const scopedRooms =
+      activeManagementLocation === 'All'
+        ? rooms
+        : activeManagementLocation === 'Unassigned'
+          ? []
+          : rooms.filter((r) => r.location === activeManagementLocation);
+    const scopedStudents = students.filter((s) =>
+      activeManagementLocation === 'All'
+        ? true
+        : (s.hostelLocation || 'Unassigned') === activeManagementLocation
+    );
+
+    const unitCaps = Array.from(
+      computeUnitCapacities(scopedRooms, scopedStudents).values()
+    );
+    const totalBeds = scopedRooms.length;
+    const activeOccupiedBeds = scopedRooms.filter(
+      (r) => r.status === 'Occupied'
+    ).length;
+    const blockedBeds = scopedRooms.filter(
+      (r) => r.status === 'Reserved / Blocked'
+    ).length;
+    const occupiedBedsFromUnits = unitCaps.reduce(
+      (sum, u) => sum + u.occupiedBeds,
+      0
+    );
+    const occupiedBeds = Math.min(
+      totalBeds,
+      Math.max(occupiedBedsFromUnits, activeOccupiedBeds + blockedBeds)
+    );
+    const occupancyPct =
+      totalBeds > 0 ? Math.round((occupiedBeds / totalBeds) * 1000) / 10 : 0;
+
+    const scopedUnitRows =
+      activeManagementLocation === 'All'
+        ? collectionReport.allUnitRows
+        : activeManagementLocation === 'Unassigned'
+          ? []
+          : collectionReport.allUnitRows.filter(
+              (u) => u.location === activeManagementLocation
+            );
+    const scopedCollectionTotals = computeSectionTotals(
+      scopedUnitRows,
+      visibleMonthIndices
+    );
+
+    const visibleMonthSet = new Set(
+      visibleMonthIndices.map(
+        (mIdx) => `${effectiveSelectedYear}-${String(mIdx + 1).padStart(2, '0')}`
+      )
+    );
+    const studentLocationById = new Map(
+      students.map((s) => [s.studentId, s.hostelLocation || 'Unassigned'])
+    );
+    const feeWaiversPeriod = roundMoney(
+      payments
+        .filter((p) => {
+          if (
+            p.paymentType !== 'Rebate / Fee Waiver' ||
+            !isSettledPaymentStatus(p.status)
+          ) {
+            return false;
+          }
+          if (!visibleMonthSet.has(p.billingMonth)) {
+            return false;
+          }
+          if (activeManagementLocation === 'All') {
+            return true;
+          }
+          const loc =
+            p.hostelLocation ||
+            studentLocationById.get(p.studentId) ||
+            'Unassigned';
+          return loc === activeManagementLocation;
+        })
+        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+    );
+
+    const collectionEfficiencyPct =
+      scopedCollectionTotals.totalExpected > 0
+        ? Math.round(
+            (scopedCollectionTotals.totalActual /
+              scopedCollectionTotals.totalExpected) *
+              1000
+          ) / 10
+        : 0;
+
+    // Section 2: Cumulative Arrears Summary (by Resident Status & Check-Out Reason)
     const scopedDefaulters = allDefaulters.filter((row) =>
       activeManagementLocation === 'All'
         ? true
@@ -1515,18 +1626,18 @@ export function ReportsTab({
 
     const defActiveRow = makeDefBucket(
       'active',
-      'Active Residents (In Hostel)',
+      'Active Residents',
       activeCount,
       activeArrears
     );
     const defCheckedOutRows = [
+      makeDefBucket('co-mia', 'Checked-Out — MIA', miaCount, miaArrears),
       makeDefBucket(
-        'co-mia',
-        'Checked-Out — MIA (Missing in Action)',
-        miaCount,
-        miaArrears
+        'co-quit',
+        'Checked-Out — Quit Studies',
+        quitCount,
+        quitArrears
       ),
-      makeDefBucket('co-quit', 'Checked-Out — Quit Studies', quitCount, quitArrears),
       makeDefBucket(
         'co-ended',
         'Checked-Out — Ended Studies',
@@ -1535,16 +1646,11 @@ export function ReportsTab({
       ),
       makeDefBucket(
         'co-moving',
-        'Checked-Out — Active (Moving Out)',
+        'Checked-Out — Active Moving Out',
         movingOutCount,
         movingOutArrears
       ),
-      makeDefBucket(
-        'co-other',
-        'Checked-Out — Other / Unspecified',
-        otherCount,
-        otherArrears
-      ),
+      makeDefBucket('co-other', 'Checked-Out — Other', otherCount, otherArrears),
     ];
     const defCheckedOutSubtotal = makeDefBucket(
       'co-subtotal',
@@ -1559,13 +1665,7 @@ export function ReportsTab({
       suspendedArrears
     );
 
-    // Section 2: Security Deposits & Hostel Registration Fees Summary
-    const scopedStudents = students.filter((s) =>
-      activeManagementLocation === 'All'
-        ? true
-        : (s.hostelLocation || 'Unassigned') === activeManagementLocation
-    );
-
+    // Section 3: Security Deposits & Hostel Registration Fees Summary
     let totalDepositHeld = 0;
     let heldTotalCount = 0;
     let activeHeldCount = 0;
@@ -1649,6 +1749,19 @@ export function ReportsTab({
       locationLabel,
       locationSlug,
       scopedResidentCount: scopedStudents.length,
+      collection: {
+        activeOperatingMonthsText,
+        activeMonthCount: visibleMonthIndices.length,
+        occupiedBeds,
+        totalBeds,
+        occupancyPct,
+        occupancyText: `${occupiedBeds} / ${totalBeds} Beds (${occupancyPct.toFixed(1)}%)`,
+        optimalPotentialRent: scopedCollectionTotals.optimalPeriodPotential,
+        expectedBilledRent: scopedCollectionTotals.totalExpected,
+        actualRentCollected: scopedCollectionTotals.totalActual,
+        feeWaiversGranted: feeWaiversPeriod,
+        collectionEfficiencyPct,
+      },
       arrears: {
         activeRow: defActiveRow,
         checkedOutRows: defCheckedOutRows,
@@ -1677,7 +1790,16 @@ export function ReportsTab({
         totalNonRefundableGisFunds,
       },
     };
-  }, [allDefaulters, students, payments, activeManagementLocation]);
+  }, [
+    allDefaulters,
+    rooms,
+    students,
+    payments,
+    activeManagementLocation,
+    collectionReport.allUnitRows,
+    visibleMonthIndices,
+    effectiveSelectedYear,
+  ]);
 
   const handleExportCollectionExcel = () => {
     const wb = XLSX.utils.book_new();
@@ -2349,7 +2471,8 @@ export function ReportsTab({
 
   const handleExportManagementSummaryExcel = () => {
     const wb = XLSX.utils.book_new();
-    const { arrears, deposits, locationLabel, locationSlug } = managementSummary;
+    const { collection, arrears, deposits, locationLabel, locationSlug } =
+      managementSummary;
 
     const aoa: Array<Array<string | number>> = [
       [
@@ -2362,21 +2485,71 @@ export function ReportsTab({
         'Location Scope',
         locationLabel,
         'Reporting Period',
-        operatingPeriodInfo.operatingPeriodText,
+        collection.activeOperatingMonthsText,
       ],
       ['Generated Date', todayISO, 'Generated By', staffName || staffEmail],
       [],
       [
-        'SECTION 1: CUMULATIVE ARREARS & DEFAULTERS SUMMARY (BY RESIDENT STATUS & CHECK-OUT REASON)',
+        'SECTION 1: RENTAL COLLECTION & OCCUPANCY SUMMARY',
+        '',
+        '',
+        '',
+      ],
+      ['Collection / Occupancy Metric', 'Basis / Notes', 'Classification', 'Value'],
+      [
+        'Active Operating Months',
+        `Starts ${effectiveOperationStartMonth}`,
+        'Period Scope',
+        collection.activeOperatingMonthsText,
+      ],
+      [
+        'Total Bed Capacity & Current Occupancy',
+        'Active occupied + reserved beds vs total beds',
+        'Occupancy',
+        collection.occupancyText,
+      ],
+      [
+        'Optimal Potential Rent (RM)',
+        `Full bed capacity × ${collection.activeMonthCount} active month(s)`,
+        'Maximum Potential',
+        collection.optimalPotentialRent,
+      ],
+      [
+        'Expected Billed Rent (RM)',
+        'Net expected rent after monthly rebates & proration',
+        'Billed Revenue',
+        collection.expectedBilledRent,
+      ],
+      [
+        'Actual Rent Collected — Cash / Bank (RM)',
+        'Settled Monthly Rent collections (net of refunds)',
+        'Cash / Bank Collected',
+        collection.actualRentCollected,
+      ],
+      [
+        'Fee Waivers / Rebates Granted (RM)',
+        'Non-cash Rebate / Fee Waiver adjustments in period',
+        'Non-Cash Waiver',
+        collection.feeWaiversGranted,
+      ],
+      [
+        'Collection Efficiency (%)',
+        'Actual Rent Collected / Expected Billed Rent × 100',
+        'Efficiency',
+        `${collection.collectionEfficiencyPct.toFixed(1)}%`,
+      ],
+      [],
+      [
+        'SECTION 2: CUMULATIVE ARREARS SUMMARY (BY RESIDENT STATUS & CHECK-OUT REASON)',
         '',
         '',
         '',
       ],
       [
         'Resident Status / Check-Out Reason',
-        'Defaulter Count',
+        'Headcount',
         'Total Outstanding (RM)',
-        '% of Total Arrears',
+        '% Share',
       ],
       [
         arrears.activeRow.label,
@@ -2414,7 +2587,7 @@ export function ReportsTab({
       ],
       [],
       [
-        'SECTION 2: SECURITY DEPOSITS & HOSTEL REGISTRATION FEES SUMMARY',
+        'SECTION 3: SECURITY DEPOSITS & HOSTEL REGISTRATION FEES SUMMARY',
         '',
         '',
         '',
@@ -2426,77 +2599,105 @@ export function ReportsTab({
         'Amount (RM)',
       ],
       [
-        'Refundable Security Deposits Held (Liability)',
+        'Refundable Deposits Held (Liability)',
         deposits.heldBreakdownText,
         'Liability',
         deposits.totalDepositHeld,
       ],
       [
-        'Forfeited Security Deposits (Usable GIS Revenue)',
+        'Forfeited Deposits (Usable GIS Revenue)',
         `${deposits.forfeitedCount} forfeited account${deposits.forfeitedCount === 1 ? '' : 's'}`,
         'GIS Revenue',
         deposits.totalDepositForfeited,
       ],
       [
-        'Refunded Security Deposits (Returned to Students)',
+        'Refunded Deposits (Returned)',
         `${deposits.refundedCount} refunded account${deposits.refundedCount === 1 ? '' : 's'}`,
         'Returned',
         deposits.totalDepositRefunded,
       ],
       [
-        'Pending Unpaid Deposits Receivable',
+        'Pending Unpaid Deposits',
         `${deposits.pendingDepositCount} resident${deposits.pendingDepositCount === 1 ? '' : 's'} owing`,
         'Receivable',
         deposits.totalDepositPending,
       ],
       [
-        'Hostel Registration Fees Collected (Usable GIS Revenue)',
+        'Hostel Registration Fees Collected',
         `${deposits.regFeePaidCount} paid account${deposits.regFeePaidCount === 1 ? '' : 's'}`,
         'GIS Revenue',
         deposits.totalRegFeePaid,
       ],
       [
-        'Pending Unpaid Registration Fees Receivable',
+        'Pending Unpaid Registration Fees',
         `${deposits.pendingRegFeeCount} resident${deposits.pendingRegFeeCount === 1 ? '' : 's'} owing`,
         'Receivable',
         deposits.totalRegFeePending,
       ],
       [
-        'Total Usable Non-Refundable GIS Funds (Forfeited Deposits + Registration Fees Collected)',
-        'Forfeited Deposits + Reg. Fees Collected',
+        'Total Usable Non-Refundable GIS Funds (RM)',
+        'Forfeited Deposits + Registration Fees Collected',
         'Net GIS Usable',
         deposits.totalNonRefundableGisFunds,
       ],
     ];
 
     const ws = XLSX.utils.aoa_to_sheet(aoa);
+    const sec1HeaderRowIdx = aoa.findIndex(
+      (r) => r[0] === 'SECTION 1: RENTAL COLLECTION & OCCUPANCY SUMMARY'
+    );
     const sec2HeaderRowIdx = aoa.findIndex(
-      (r) => r[0] === 'SECTION 2: SECURITY DEPOSITS & HOSTEL REGISTRATION FEES SUMMARY'
+      (r) =>
+        r[0] ===
+        'SECTION 2: CUMULATIVE ARREARS SUMMARY (BY RESIDENT STATUS & CHECK-OUT REASON)'
+    );
+    const sec3HeaderRowIdx = aoa.findIndex(
+      (r) => r[0] === 'SECTION 3: SECURITY DEPOSITS & HOSTEL REGISTRATION FEES SUMMARY'
     );
 
     ws['!merges'] = [
       { s: { r: 0, c: 0 }, e: { r: 0, c: 3 } },
-      { s: { r: 4, c: 0 }, e: { r: 4, c: 3 } },
+      ...(sec1HeaderRowIdx >= 0
+        ? [{ s: { r: sec1HeaderRowIdx, c: 0 }, e: { r: sec1HeaderRowIdx, c: 3 } }]
+        : []),
       ...(sec2HeaderRowIdx >= 0
         ? [{ s: { r: sec2HeaderRowIdx, c: 0 }, e: { r: sec2HeaderRowIdx, c: 3 } }]
+        : []),
+      ...(sec3HeaderRowIdx >= 0
+        ? [{ s: { r: sec3HeaderRowIdx, c: 0 }, e: { r: sec3HeaderRowIdx, c: 3 } }]
         : []),
     ];
 
     ws['!cols'] = [
-      { wch: 56 },
-      { wch: 44 },
+      { wch: 52 },
+      { wch: 46 },
       { wch: 24 },
-      { wch: 26 },
+      { wch: 28 },
     ];
 
-    // Format numeric RM currency cells cleanly
-    for (let rIdx = 6; rIdx < aoa.length; rIdx += 1) {
-      if (sec2HeaderRowIdx >= 0 && rIdx < sec2HeaderRowIdx) {
+    // Format numeric RM currency cells cleanly across all 3 sections
+    for (let rIdx = 0; rIdx < aoa.length; rIdx += 1) {
+      if (
+        sec1HeaderRowIdx >= 0 &&
+        sec2HeaderRowIdx >= 0 &&
+        rIdx >= sec1HeaderRowIdx + 2 &&
+        rIdx < sec2HeaderRowIdx
+      ) {
+        const ref = XLSX.utils.encode_cell({ r: rIdx, c: 3 });
+        if (ws[ref] && typeof ws[ref].v === 'number') {
+          ws[ref].z = '"RM "#,##0.00';
+        }
+      } else if (
+        sec2HeaderRowIdx >= 0 &&
+        sec3HeaderRowIdx >= 0 &&
+        rIdx >= sec2HeaderRowIdx + 2 &&
+        rIdx < sec3HeaderRowIdx
+      ) {
         const ref = XLSX.utils.encode_cell({ r: rIdx, c: 2 });
         if (ws[ref] && typeof ws[ref].v === 'number') {
           ws[ref].z = '"RM "#,##0.00';
         }
-      } else if (sec2HeaderRowIdx >= 0 && rIdx >= sec2HeaderRowIdx + 2) {
+      } else if (sec3HeaderRowIdx >= 0 && rIdx >= sec3HeaderRowIdx + 2) {
         const ref = XLSX.utils.encode_cell({ r: rIdx, c: 3 });
         if (ws[ref] && typeof ws[ref].v === 'number') {
           ws[ref].z = '"RM "#,##0.00';
@@ -2818,7 +3019,7 @@ export function ReportsTab({
         @media print {
           @page {
             size: ${printMode === 'managementBrief' ? 'A4 portrait' : 'A4 landscape'};
-            margin: ${printMode === 'managementBrief' ? '12mm' : '10mm'};
+            margin: 10mm;
           }
         }
       `}</style>
@@ -2896,7 +3097,8 @@ export function ReportsTab({
               Consolidated Management Summary:
             </span>
             <span>
-              {managementSummary.locationLabel} · {operatingPeriodInfo.operatingPeriodText}
+              {managementSummary.locationLabel} ·{' '}
+              {managementSummary.collection.activeOperatingMonthsText}
             </span>
           </div>
 
@@ -3261,18 +3463,19 @@ export function ReportsTab({
 
       {/* Dedicated 1-Page A4 Portrait Management Brief (visible ONLY when printMode === 'managementBrief' during print) */}
       {printMode === 'managementBrief' && (
-        <div className="hidden print:block text-slate-900 space-y-3.5">
+        <div className="hidden print:block text-slate-900 space-y-2.5">
           {/* Official 1-Page Management Brief Header */}
-          <div className="border-b-2 border-slate-900 pb-2">
-            <h1 className="font-display text-[15px] font-bold text-slate-900 uppercase tracking-wide">
+          <div className="border-b-2 border-slate-900 pb-1.5">
+            <h1 className="font-display text-[14px] font-bold text-slate-900 uppercase tracking-wide">
               Global Institute of Studies (GIS) Nilai — Hostel Financial &amp; Arrears Management Summary
             </h1>
-            <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-700">
+            <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[9.5px] text-slate-700">
               <span>
                 <strong>Location Scope:</strong> {managementSummary.locationLabel}
               </span>
               <span>
-                <strong>Reporting Period:</strong> {operatingPeriodInfo.operatingPeriodText}
+                <strong>Reporting Period:</strong>{' '}
+                {managementSummary.collection.activeOperatingMonthsText}
               </span>
               <span className="font-mono tabular-nums">
                 <strong>Generated Date:</strong> {todayISO}
@@ -3280,89 +3483,194 @@ export function ReportsTab({
             </div>
           </div>
 
-          {/* Section 1: Cumulative Arrears & Defaulters Summary */}
-          <section className="border border-slate-400">
-            <div className="bg-slate-100 border-b border-slate-400 px-2.5 py-1.5 flex items-center justify-between">
-              <h2 className="font-display text-[11px] font-bold uppercase tracking-wide text-slate-900">
-                Section 1: Cumulative Arrears &amp; Defaulters Summary (by Resident Status &amp; Check-Out Reason)
+          {/* Section 1: Hostel Rental Collection & Occupancy Summary */}
+          <section className="border border-slate-400 break-inside-avoid">
+            <div className="bg-slate-100 border-b border-slate-400 px-2.5 py-1 flex items-center justify-between">
+              <h2 className="font-display text-[10.5px] font-bold uppercase tracking-wide text-slate-900">
+                Section 1: Rental Collection &amp; Occupancy Summary
               </h2>
-              <span className="text-[10px] font-mono font-bold tabular-nums text-slate-800">
-                {managementSummary.arrears.grandTotalCount} Defaulter(s) ·{' '}
-                {formatRM(managementSummary.arrears.grandTotalArrears)}
+              <span className="text-[9.5px] font-mono font-bold tabular-nums text-blue-950">
+                Efficiency:{' '}
+                {managementSummary.collection.collectionEfficiencyPct.toFixed(1)}% ·{' '}
+                {managementSummary.collection.occupancyText}
               </span>
             </div>
-            <table className="w-full text-left border-collapse text-[10px] leading-tight">
+            <table className="w-full text-left border-collapse text-[9.5px] leading-tight">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-300 text-slate-700 uppercase">
-                  <th className="px-2.5 py-1.5 font-semibold">
-                    Resident Status / Check-Out Reason
+                  <th className="px-2 py-1 font-semibold">
+                    Collection / Occupancy Metric
                   </th>
-                  <th className="px-2.5 py-1.5 font-semibold text-right whitespace-nowrap">
-                    Defaulter Count
-                  </th>
-                  <th className="px-2.5 py-1.5 font-semibold text-right whitespace-nowrap">
-                    Total Outstanding (RM)
-                  </th>
-                  <th className="px-2.5 py-1.5 font-semibold text-right whitespace-nowrap">
-                    % of Total Arrears
+                  <th className="px-2 py-1 font-semibold">Basis / Period Scope</th>
+                  <th className="px-2 py-1 font-semibold text-right whitespace-nowrap">
+                    Value / Amount
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
                 <tr>
-                  <td className="px-2.5 py-1.5 font-medium text-slate-900">
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Active Operating Months
+                  </td>
+                  <td className="px-2 py-1 text-slate-600">
+                    Hostel operations start {effectiveOperationStartMonth}
+                  </td>
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
+                    {managementSummary.collection.activeOperatingMonthsText}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Total Bed Capacity &amp; Current Occupancy
+                  </td>
+                  <td className="px-2 py-1 text-slate-600">
+                    Occupied &amp; reserved beds over total room inventory
+                  </td>
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
+                    {managementSummary.collection.occupancyText}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Optimal Potential Rent (RM)
+                  </td>
+                  <td className="px-2 py-1 text-slate-600">
+                    Full bed capacity × {managementSummary.collection.activeMonthCount}{' '}
+                    active operating month(s)
+                  </td>
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
+                    {formatRM(managementSummary.collection.optimalPotentialRent)}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Expected Billed Rent (RM)
+                  </td>
+                  <td className="px-2 py-1 text-slate-600">
+                    Net expected rent from residents (after monthly rebates)
+                  </td>
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
+                    {formatRM(managementSummary.collection.expectedBilledRent)}
+                  </td>
+                </tr>
+                <tr className="bg-emerald-50/50">
+                  <td className="px-2 py-1 font-semibold text-emerald-950">
+                    Actual Rent Collected — Cash / Bank (RM)
+                  </td>
+                  <td className="px-2 py-1 text-emerald-900/80">
+                    Total settled cash/bank rent collections for period
+                  </td>
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-bold text-emerald-900">
+                    {formatRM(managementSummary.collection.actualRentCollected)}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Fee Waivers / Rebates Granted (RM)
+                  </td>
+                  <td className="px-2 py-1 text-slate-600">
+                    Non-cash Rebate / Fee Waiver credits granted in period
+                  </td>
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
+                    {formatRM(managementSummary.collection.feeWaiversGranted)}
+                  </td>
+                </tr>
+                <tr className="bg-blue-50/60 font-bold text-blue-950 border-t border-slate-300">
+                  <td className="px-2 py-1">Collection Efficiency (%)</td>
+                  <td className="px-2 py-1 font-normal text-blue-900/80">
+                    (Actual Rent Collected ÷ Expected Billed Rent) × 100
+                  </td>
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
+                    {managementSummary.collection.collectionEfficiencyPct.toFixed(1)}%
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+
+          {/* Section 2: Cumulative Arrears Summary (by Resident Status & Check-Out Reason) */}
+          <section className="border border-slate-400 break-inside-avoid">
+            <div className="bg-slate-100 border-b border-slate-400 px-2.5 py-1 flex items-center justify-between">
+              <h2 className="font-display text-[10.5px] font-bold uppercase tracking-wide text-slate-900">
+                Section 2: Cumulative Arrears Summary (by Resident Status &amp; Check-Out Reason)
+              </h2>
+              <span className="text-[9.5px] font-mono font-bold tabular-nums text-slate-800">
+                {managementSummary.arrears.grandTotalCount} Resident(s) ·{' '}
+                {formatRM(managementSummary.arrears.grandTotalArrears)}
+              </span>
+            </div>
+            <table className="w-full text-left border-collapse text-[9.5px] leading-tight">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-300 text-slate-700 uppercase">
+                  <th className="px-2 py-1 font-semibold">
+                    Resident Status / Check-Out Reason
+                  </th>
+                  <th className="px-2 py-1 font-semibold text-right whitespace-nowrap">
+                    Headcount
+                  </th>
+                  <th className="px-2 py-1 font-semibold text-right whitespace-nowrap">
+                    Total Outstanding (RM)
+                  </th>
+                  <th className="px-2 py-1 font-semibold text-right whitespace-nowrap">
+                    % Share
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                <tr>
+                  <td className="px-2 py-1 font-medium text-slate-900">
                     {managementSummary.arrears.activeRow.label}
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {managementSummary.arrears.activeRow.count}
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                     {formatRM(managementSummary.arrears.activeRow.arrears)}
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {managementSummary.arrears.activeRow.sharePct.toFixed(1)}%
                   </td>
                 </tr>
                 {managementSummary.arrears.checkedOutRows.map((row) => (
                   <tr key={row.key}>
-                    <td className="px-2.5 py-1.5 text-slate-800">{row.label}</td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                    <td className="px-2 py-1 text-slate-800">{row.label}</td>
+                    <td className="px-2 py-1 text-right font-mono tabular-nums">
                       {row.count}
                     </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                    <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                       {formatRM(row.arrears)}
                     </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                    <td className="px-2 py-1 text-right font-mono tabular-nums">
                       {row.sharePct.toFixed(1)}%
                     </td>
                   </tr>
                 ))}
                 <tr className="bg-slate-100 border-t border-slate-400 font-bold text-slate-900">
-                  <td className="px-2.5 py-1.5">
+                  <td className="px-2 py-1">
                     {managementSummary.arrears.checkedOutSubtotal.label}
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {managementSummary.arrears.checkedOutSubtotal.count}
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {formatRM(managementSummary.arrears.checkedOutSubtotal.arrears)}
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {managementSummary.arrears.checkedOutSubtotal.sharePct.toFixed(1)}%
                   </td>
                 </tr>
                 {managementSummary.arrears.suspendedRow.count > 0 && (
                   <tr>
-                    <td className="px-2.5 py-1.5 text-slate-800">
+                    <td className="px-2 py-1 text-slate-800">
                       {managementSummary.arrears.suspendedRow.label}
                     </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                    <td className="px-2 py-1 text-right font-mono tabular-nums">
                       {managementSummary.arrears.suspendedRow.count}
                     </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                    <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                       {formatRM(managementSummary.arrears.suspendedRow.arrears)}
                     </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                    <td className="px-2 py-1 text-right font-mono tabular-nums">
                       {managementSummary.arrears.suspendedRow.sharePct.toFixed(1)}%
                     </td>
                   </tr>
@@ -3370,16 +3678,16 @@ export function ReportsTab({
               </tbody>
               <tfoot>
                 <tr className="bg-slate-200 border-t-2 border-slate-500 font-bold text-slate-900">
-                  <td className="px-2.5 py-1.5 uppercase">
+                  <td className="px-2 py-1 uppercase">
                     Grand Total Outstanding Arrears (RM)
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {managementSummary.arrears.grandTotalCount}
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-red-800">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums text-red-800">
                     {formatRM(managementSummary.arrears.grandTotalArrears)}
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums">
                     {managementSummary.arrears.grandTotalSharePct.toFixed(1)}%
                   </td>
                 </tr>
@@ -3387,134 +3695,134 @@ export function ReportsTab({
             </table>
           </section>
 
-          {/* Section 2: Security Deposits & Hostel Registration Fees Summary */}
-          <section className="border border-slate-400">
-            <div className="bg-slate-100 border-b border-slate-400 px-2.5 py-1.5 flex items-center justify-between">
-              <h2 className="font-display text-[11px] font-bold uppercase tracking-wide text-slate-900">
-                Section 2: Security Deposits &amp; Hostel Registration Fees Summary
+          {/* Section 3: Security Deposits & Hostel Registration Fees Summary */}
+          <section className="border border-slate-400 break-inside-avoid">
+            <div className="bg-slate-100 border-b border-slate-400 px-2.5 py-1 flex items-center justify-between">
+              <h2 className="font-display text-[10.5px] font-bold uppercase tracking-wide text-slate-900">
+                Section 3: Security Deposits &amp; Hostel Registration Fees Summary
               </h2>
-              <span className="text-[10px] font-mono font-bold tabular-nums text-emerald-900">
+              <span className="text-[9.5px] font-mono font-bold tabular-nums text-emerald-900">
                 Usable GIS Funds:{' '}
                 {formatRM(managementSummary.deposits.totalNonRefundableGisFunds)}
               </span>
             </div>
-            <table className="w-full text-left border-collapse text-[10px] leading-tight">
+            <table className="w-full text-left border-collapse text-[9.5px] leading-tight">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-300 text-slate-700 uppercase">
-                  <th className="px-2.5 py-1.5 font-semibold">
+                  <th className="px-2 py-1 font-semibold">
                     Fee / Fund Category
                   </th>
-                  <th className="px-2.5 py-1.5 font-semibold">
+                  <th className="px-2 py-1 font-semibold">
                     Accounts / Breakdown
                   </th>
-                  <th className="px-2.5 py-1.5 font-semibold whitespace-nowrap">
+                  <th className="px-2 py-1 font-semibold whitespace-nowrap">
                     Classification
                   </th>
-                  <th className="px-2.5 py-1.5 font-semibold text-right whitespace-nowrap">
+                  <th className="px-2 py-1 font-semibold text-right whitespace-nowrap">
                     Amount (RM)
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
                 <tr>
-                  <td className="px-2.5 py-1.5 font-medium text-slate-900">
-                    Refundable Security Deposits Held (Liability)
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Refundable Deposits Held (Liability)
                   </td>
-                  <td className="px-2.5 py-1.5 text-slate-700">
+                  <td className="px-2 py-1 text-slate-700">
                     {managementSummary.deposits.heldBreakdownText}
                   </td>
-                  <td className="px-2.5 py-1.5 font-medium text-blue-900">
+                  <td className="px-2 py-1 font-medium text-blue-900">
                     Liability
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                     {formatRM(managementSummary.deposits.totalDepositHeld)}
                   </td>
                 </tr>
                 <tr>
-                  <td className="px-2.5 py-1.5 font-medium text-slate-900">
-                    Forfeited Security Deposits (Usable GIS Revenue)
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Forfeited Deposits (Usable GIS Revenue)
                   </td>
-                  <td className="px-2.5 py-1.5 text-slate-700">
+                  <td className="px-2 py-1 text-slate-700">
                     {managementSummary.deposits.forfeitedCount} forfeited account
                     {managementSummary.deposits.forfeitedCount === 1 ? '' : 's'}
                   </td>
-                  <td className="px-2.5 py-1.5 font-medium text-amber-900">
+                  <td className="px-2 py-1 font-medium text-amber-900">
                     GIS Revenue
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                     {formatRM(managementSummary.deposits.totalDepositForfeited)}
                   </td>
                 </tr>
                 <tr>
-                  <td className="px-2.5 py-1.5 font-medium text-slate-900">
-                    Refunded Security Deposits (Returned to Students)
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Refunded Deposits (Returned)
                   </td>
-                  <td className="px-2.5 py-1.5 text-slate-700">
+                  <td className="px-2 py-1 text-slate-700">
                     {managementSummary.deposits.refundedCount} refunded account
                     {managementSummary.deposits.refundedCount === 1 ? '' : 's'}
                   </td>
-                  <td className="px-2.5 py-1.5 font-medium text-slate-700">
+                  <td className="px-2 py-1 font-medium text-slate-700">
                     Returned
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                     {formatRM(managementSummary.deposits.totalDepositRefunded)}
                   </td>
                 </tr>
                 <tr>
-                  <td className="px-2.5 py-1.5 font-medium text-slate-900">
-                    Pending Unpaid Deposits Receivable
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Pending Unpaid Deposits
                   </td>
-                  <td className="px-2.5 py-1.5 text-slate-700">
+                  <td className="px-2 py-1 text-slate-700">
                     {managementSummary.deposits.pendingDepositCount} resident
                     {managementSummary.deposits.pendingDepositCount === 1 ? '' : 's'}{' '}
                     owing
                   </td>
-                  <td className="px-2.5 py-1.5 font-medium text-red-800">
+                  <td className="px-2 py-1 font-medium text-red-800">
                     Receivable
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                     {formatRM(managementSummary.deposits.totalDepositPending)}
                   </td>
                 </tr>
                 <tr>
-                  <td className="px-2.5 py-1.5 font-medium text-slate-900">
-                    Hostel Registration Fees Collected (Usable GIS Revenue)
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Hostel Registration Fees Collected
                   </td>
-                  <td className="px-2.5 py-1.5 text-slate-700">
+                  <td className="px-2 py-1 text-slate-700">
                     {managementSummary.deposits.regFeePaidCount} paid account
                     {managementSummary.deposits.regFeePaidCount === 1 ? '' : 's'}
                   </td>
-                  <td className="px-2.5 py-1.5 font-medium text-teal-900">
+                  <td className="px-2 py-1 font-medium text-teal-900">
                     GIS Revenue
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                     {formatRM(managementSummary.deposits.totalRegFeePaid)}
                   </td>
                 </tr>
                 <tr>
-                  <td className="px-2.5 py-1.5 font-medium text-slate-900">
-                    Pending Unpaid Registration Fees Receivable
+                  <td className="px-2 py-1 font-medium text-slate-900">
+                    Pending Unpaid Registration Fees
                   </td>
-                  <td className="px-2.5 py-1.5 text-slate-700">
+                  <td className="px-2 py-1 text-slate-700">
                     {managementSummary.deposits.pendingRegFeeCount} resident
                     {managementSummary.deposits.pendingRegFeeCount === 1 ? '' : 's'}{' '}
                     owing
                   </td>
-                  <td className="px-2.5 py-1.5 font-medium text-red-800">
+                  <td className="px-2 py-1 font-medium text-red-800">
                     Receivable
                   </td>
-                  <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-semibold">
+                  <td className="px-2 py-1 text-right font-mono tabular-nums font-semibold">
                     {formatRM(managementSummary.deposits.totalRegFeePending)}
                   </td>
                 </tr>
               </tbody>
               <tfoot>
                 <tr className="bg-emerald-50 border-t-2 border-slate-500 font-bold text-emerald-950">
-                  <td colSpan={2} className="px-2.5 py-2">
-                    Total Usable Non-Refundable GIS Funds (Forfeited Deposits + Registration Fees Collected)
+                  <td colSpan={2} className="px-2 py-1.5">
+                    Total Usable Non-Refundable GIS Funds (RM)
                   </td>
-                  <td className="px-2.5 py-2 uppercase">Net GIS Usable</td>
-                  <td className="px-2.5 py-2 text-right font-mono tabular-nums text-[11px]">
+                  <td className="px-2 py-1.5 uppercase">Net GIS Usable</td>
+                  <td className="px-2 py-1.5 text-right font-mono tabular-nums text-[10px]">
                     {formatRM(managementSummary.deposits.totalNonRefundableGisFunds)}
                   </td>
                 </tr>
@@ -3523,9 +3831,9 @@ export function ReportsTab({
           </section>
 
           {/* Compact 3-Column Management Sign-Off Block */}
-          <div className="pt-5 grid grid-cols-3 gap-8 text-[10px] text-slate-800 break-inside-avoid">
+          <div className="pt-2.5 grid grid-cols-3 gap-6 text-[9.5px] text-slate-800 break-inside-avoid">
             <div>
-              <p className="font-semibold uppercase text-slate-600 mb-9">
+              <p className="font-semibold uppercase text-slate-600 mb-6">
                 Prepared By:
               </p>
               <div className="border-t border-slate-700 pt-1">
@@ -3535,7 +3843,7 @@ export function ReportsTab({
               </div>
             </div>
             <div>
-              <p className="font-semibold uppercase text-slate-600 mb-9">
+              <p className="font-semibold uppercase text-slate-600 mb-6">
                 Checked By:
               </p>
               <div className="border-t border-slate-700 pt-1">
@@ -3545,7 +3853,7 @@ export function ReportsTab({
               </div>
             </div>
             <div>
-              <p className="font-semibold uppercase text-slate-600 mb-9">
+              <p className="font-semibold uppercase text-slate-600 mb-6">
                 Approved By:
               </p>
               <div className="border-t border-slate-700 pt-1">

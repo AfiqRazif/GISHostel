@@ -16,6 +16,8 @@ import {
   calculateResidentBilling,
   formatRM,
   formatTimestamp,
+  getCheckOutReasonBadgeStyle,
+  getCheckOutReasonShortLabel,
   getCurrentMonthISO,
   getPaymentBankRef,
   getPaymentReceiptNo,
@@ -25,6 +27,7 @@ import {
   HostelLocation,
   isCashPaymentType,
   Payment,
+  resolveCheckOutReason,
   resolveOccupantType,
   Room,
   StaffRole,
@@ -349,6 +352,8 @@ export function DashboardTab({
       'Status',
       'Check-In Date',
       'Check-Out Date',
+      'Check-Out Reason',
+      'Check-Out Notes',
       'Standard Room Rate (RM)',
       'Monthly Rebate (RM)',
       'Rebate Reason',
@@ -377,6 +382,10 @@ export function DashboardTab({
         student.status,
         student.checkInDate,
         student.checkOutDate || '',
+        student.status === 'Checked-Out'
+          ? resolveCheckOutReason(student.checkOutReason) || ''
+          : '',
+        student.status === 'Checked-Out' ? student.checkOutNotes || '' : '',
         billing.standardRoomRate.toFixed(2),
         billing.monthlyRebate.toFixed(2),
         billing.rebateReason,
@@ -860,7 +869,26 @@ export function DashboardTab({
                       {formatRM(billing.outstandingBalance)}
                     </td>
                     <td className="py-3 px-4">
-                      <StatusBadge status={student.status} />
+                      <div className="flex flex-col items-start gap-1">
+                        <StatusBadge status={student.status} />
+                        {student.status === 'Checked-Out' &&
+                          resolveCheckOutReason(student.checkOutReason) && (
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 text-[10px] font-semibold border rounded-md whitespace-nowrap ${getCheckOutReasonBadgeStyle(
+                                student.checkOutReason
+                              )}`}
+                              title={
+                                student.checkOutNotes
+                                  ? `${student.checkOutReason}: ${student.checkOutNotes}`
+                                  : student.checkOutReason
+                              }
+                            >
+                              {getCheckOutReasonShortLabel(
+                                student.checkOutReason
+                              )}
+                            </span>
+                          )}
+                      </div>
                     </td>
                     {!isViewer && (
                       <td className="py-3 px-4 text-right whitespace-nowrap">

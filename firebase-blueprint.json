@@ -173,6 +173,17 @@
           "maxLength": 10,
           "description": "Nullable check-out date YYYY-MM-DD"
         },
+        "checkOutReason": {
+          "type": "string",
+          "enum": ["Active - Moving Out", "Ended Studies", "MIA", "Other"],
+          "maxLength": 32,
+          "description": "Structured check-out departure reason"
+        },
+        "checkOutNotes": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Optional remarks about resident check-out departure"
+        },
         "expectedDeposit": {
           "type": "number",
           "description": "Expected hostel security deposit in RM (defaults to 300 for Students, 0 for Staff/Event Guests)"
@@ -560,6 +571,65 @@
         }
       },
       "required": ["uid", "username", "email", "fullName", "role", "active", "createdAt"]
+    },
+    "ActiveSession": {
+      "title": "ActiveSession",
+      "description": "Real-time portal presence heartbeat for an active authenticated staff browser tab.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Per-tab unique session identifier stored in sessionStorage"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the signed-in staff user"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Authenticated staff email address"
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Staff user full name"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Master Admin", "Admin", "Staff", "Viewer"],
+          "maxLength": 32,
+          "description": "Staff RBAC role"
+        },
+        "activeTab": {
+          "type": "string",
+          "enum": ["dashboard", "students", "payments", "rooms", "reports", "users"],
+          "maxLength": 32,
+          "description": "Currently active portal navigation tab"
+        },
+        "lastSeen": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest presence heartbeat"
+        }
+      },
+      "required": [
+        "sessionId",
+        "uid",
+        "email",
+        "fullName",
+        "role",
+        "activeTab",
+        "lastSeen"
+      ]
     }
   },
   "firestore": {
@@ -582,6 +652,10 @@
     "/staff_users/{uid}": {
       "schema": { "$ref": "#/entities/StaffUser" },
       "description": "Managed GIS staff user accounts with Master Admin RBAC and active toggle."
+    },
+    "/presence/{sessionId}": {
+      "schema": { "$ref": "#/entities/ActiveSession" },
+      "description": "Ephemeral active staff presence sessions readable exclusively by Master Admin."
     }
   }
 }

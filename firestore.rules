@@ -23,6 +23,10 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/staff_users/$(request.auth.uid)).data.role in ['Master Admin', 'Admin', 'Staff', 'Viewer'];
     }
 
+    function isAuthorizedStaff() {
+      return isActivePortalUser();
+    }
+
     function isWriteStaff() {
       return isSignedIn()
         && exists(/databases/$(database)/documents/staff_users/$(request.auth.uid))
@@ -55,6 +59,19 @@ service cloud.firestore {
         && (!('authProvider' in data) || (data.authProvider is string && data.authProvider.size() >= 1 && data.authProvider.size() <= 32));
     }
 
+    function isValidActiveSessionShape(data, sessionId) {
+      return data.keys().hasAll(['sessionId', 'uid', 'email', 'fullName', 'role', 'activeTab', 'lastSeen'])
+        && data.keys().hasOnly(['sessionId', 'uid', 'email', 'fullName', 'role', 'activeTab', 'lastSeen'])
+        && data.sessionId is string && data.sessionId == sessionId && isValidId(data.sessionId)
+        && data.uid is string && data.uid == request.auth.uid && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.role in ['Master Admin', 'Admin', 'Staff', 'Viewer']
+        && data.role == get(/databases/$(database)/documents/staff_users/$(request.auth.uid)).data.role
+        && data.activeTab in ['dashboard', 'students', 'payments', 'rooms', 'reports', 'users']
+        && data.lastSeen == request.time;
+    }
+
     // ---------------------------------------------------------
     // Operational Hostel Collections:
     // - Read: Active Portal Users (Master Admin, Admin, Staff, Viewer)
@@ -73,6 +90,30 @@ service cloud.firestore {
     match /payments/{paymentId} {
       allow read: if isActivePortalUser();
       allow write: if isWriteStaff();
+    }
+
+    // ---------------------------------------------------------
+    // Real-time Staff Presence Sessions
+    // - Write/Delete: Authenticated authorized staff for own uid only
+    // - Read (get/list): Master Admin only
+    // ---------------------------------------------------------
+    match /presence/{sessionId} {
+      allow get: if isValidId(sessionId) && isMasterAdmin();
+      allow list: if isMasterAdmin();
+      allow create: if isAuthorizedStaff()
+        && isValidId(sessionId)
+        && isValidActiveSessionShape(request.resource.data, sessionId)
+        && request.resource.data.uid == request.auth.uid;
+      allow update: if isAuthorizedStaff()
+        && isValidId(sessionId)
+        && isValidActiveSessionShape(request.resource.data, sessionId)
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.sessionId == resource.data.sessionId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeTab', 'lastSeen', 'fullName', 'role', 'email']);
+      allow delete: if isAuthorizedStaff()
+        && isValidId(sessionId)
+        && resource.data.uid == request.auth.uid;
     }
 
     // ---------------------------------------------------------

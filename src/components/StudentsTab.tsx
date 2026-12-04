@@ -27,10 +27,14 @@ import {
   calculateFirstMonthDefaults,
   calculateMonthInstallmentStatus,
   calculateStudentBilling,
+  CHECK_OUT_REASONS,
+  CheckOutReason,
   DepositDisposition,
   enumerateMonthsISO,
   formatRM,
   formatTimestamp,
+  getCheckOutReasonBadgeStyle,
+  getCheckOutReasonShortLabel,
   getCurrentMonthISO,
   getDefaultUpfrontFees,
   getNormalizedStayHistory,
@@ -59,6 +63,7 @@ import {
   REBATE_REASONS,
   ResidentHostelLocation,
   resolveBedsOccupiedCount,
+  resolveCheckOutReason,
   resolveOccupantType,
   Room,
   StaffRole,
@@ -145,6 +150,9 @@ export function StudentsTab({
   const [statusFilter, setStatusFilter] = useState<
     'All' | StudentStatus | 'Room Unassigned' | 'Pending Upfront Fees'
   >('All');
+  const [checkOutReasonFilter, setCheckOutReasonFilter] = useState<
+    'All' | CheckOutReason
+  >('All');
 
   // Register modal state
   const [showRegisterModal, setShowRegisterModal] = useState(false);
@@ -162,6 +170,9 @@ export function StudentsTab({
   const [regRoomId, setRegRoomId] = useState('');
   const [regCheckInDate, setRegCheckInDate] = useState(getTodayISO());
   const [regCheckOutDate, setRegCheckOutDate] = useState(getTodayISO());
+  const [regCheckOutReason, setRegCheckOutReason] =
+    useState<CheckOutReason>('Ended Studies');
+  const [regCheckOutNotes, setRegCheckOutNotes] = useState('');
   const [regExpectedDeposit, setRegExpectedDeposit] = useState('300');
   const [regDepositPaid, setRegDepositPaid] = useState('0');
   const [regExpectedRegFee, setRegExpectedRegFee] = useState('50');
@@ -187,6 +198,12 @@ export function StudentsTab({
   const [editStatus, setEditStatus] = useState<StudentStatus>('Active');
   const [editCheckInDate, setEditCheckInDate] = useState('');
   const [editCheckOutDate, setEditCheckOutDate] = useState('');
+  const [editCheckOutReason, setEditCheckOutReason] = useState<
+    CheckOutReason | ''
+  >('');
+  const [editCheckOutNotes, setEditCheckOutNotes] = useState('');
+  const [editForfeitDepositForMia, setEditForfeitDepositForMia] =
+    useState(false);
   const [editExpectedDeposit, setEditExpectedDeposit] = useState('300');
   const [editDepositPaid, setEditDepositPaid] = useState('0');
   const [editDepositDisposition, setEditDepositDisposition] =
@@ -625,6 +642,15 @@ export function StudentsTab({
           const b = billingByStudentId.get(s.studentId);
           return Boolean(b?.hasPendingUpfrontFee);
         }
+        if (
+          statusFilter === 'Checked-Out' &&
+          checkOutReasonFilter !== 'All'
+        ) {
+          return (
+            s.status === 'Checked-Out' &&
+            resolveCheckOutReason(s.checkOutReason) === checkOutReasonFilter
+          );
+        }
         return s.status === statusFilter;
       })
       .filter((s) => {
@@ -643,6 +669,7 @@ export function StudentsTab({
     locationFilter,
     occupantTypeFilter,
     statusFilter,
+    checkOutReasonFilter,
     searchQuery,
   ]);
 
@@ -770,6 +797,8 @@ export function StudentsTab({
     const today = getTodayISO();
     setRegCheckInDate(today);
     setRegCheckOutDate(today);
+    setRegCheckOutReason('Ended Studies');
+    setRegCheckOutNotes('');
     const defaultUpfront = getDefaultUpfrontFees('Student');
     setRegExpectedDeposit(String(defaultUpfront.expectedDeposit));
     setRegDepositPaid('0');
@@ -910,6 +939,8 @@ export function StudentsTab({
           status: regStatus,
           checkInDate: regCheckInDate,
           checkOutDate: regStatus === 'Checked-Out' ? regCheckOutDate : null,
+          checkOutReason: regStatus === 'Checked-Out' ? regCheckOutReason : undefined,
+          checkOutNotes: regStatus === 'Checked-Out' ? regCheckOutNotes : '',
           expectedDeposit: Number(regExpectedDeposit) || 0,
           depositPaid: depositNow,
           depositPaidNow: depositNow,
@@ -996,6 +1027,9 @@ export function StudentsTab({
     setEditCheckOutDate(
       presetCheckOut ? getTodayISO() : student.checkOutDate || ''
     );
+    setEditCheckOutReason(resolveCheckOutReason(student.checkOutReason) || '');
+    setEditCheckOutNotes(student.checkOutNotes || '');
+    setEditForfeitDepositForMia(false);
     setEditExpectedDeposit(String(billing.expectedDeposit));
     setEditDepositPaid(String(billing.depositPaid));
     setEditDepositDisposition(billing.depositDisposition);
@@ -1021,6 +1055,7 @@ export function StudentsTab({
     }
     if (nextStatus !== 'Checked-Out') {
       setEditCheckOutDate('');
+      setEditForfeitDepositForMia(false);
     }
     if (
       editingStudent?.status === 'Checked-Out' &&
@@ -1098,6 +1133,12 @@ export function StudentsTab({
           : 1
       : 0;
 
+    if (editStatus === 'Checked-Out' && !editCheckOutReason) {
+      setSubmitting(false);
+      setFormError('Please select a Check-Out Reason.');
+      return;
+    }
+
     try {
       await updateStudentRecord(
         editingStudent,
@@ -1113,6 +1154,15 @@ export function StudentsTab({
           status: editStatus,
           checkInDate: editCheckInDate,
           checkOutDate: editStatus === 'Checked-Out' ? editCheckOutDate : null,
+          checkOutReason:
+            editStatus === 'Checked-Out'
+              ? (editCheckOutReason as CheckOutReason)
+              : undefined,
+          checkOutNotes: editStatus === 'Checked-Out' ? editCheckOutNotes : '',
+          forfeitDepositForMia:
+            editStatus === 'Checked-Out' &&
+            editCheckOutReason === 'MIA' &&
+            editForfeitDepositForMia,
           expectedDeposit: Number(editExpectedDeposit) || 0,
           depositPaid: Number(editDepositPaid) || 0,
           depositDisposition: editDepositDisposition,
@@ -2105,15 +2155,17 @@ export function StudentsTab({
 
           <select
             value={statusFilter}
-            onChange={(e) =>
-              setStatusFilter(
-                e.target.value as
-                  | 'All'
-                  | StudentStatus
-                  | 'Room Unassigned'
-                  | 'Pending Upfront Fees'
-              )
-            }
+            onChange={(e) => {
+              const next = e.target.value as
+                | 'All'
+                | StudentStatus
+                | 'Room Unassigned'
+                | 'Pending Upfront Fees';
+              setStatusFilter(next);
+              if (next !== 'Checked-Out') {
+                setCheckOutReasonFilter('All');
+              }
+            }}
             aria-label="Filter residents by residency status"
             className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
           >
@@ -2126,6 +2178,26 @@ export function StudentsTab({
               </option>
             ))}
           </select>
+
+          {statusFilter === 'Checked-Out' && (
+            <select
+              value={checkOutReasonFilter}
+              onChange={(e) =>
+                setCheckOutReasonFilter(
+                  e.target.value as 'All' | CheckOutReason
+                )
+              }
+              aria-label="Filter Checked-Out residents by Check-Out Reason"
+              className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+            >
+              <option value="All">All Check-Out Reasons</option>
+              {CHECK_OUT_REASONS.map((r) => (
+                <option key={r.value} value={r.value}>
+                  {r.shortLabel}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         {!isViewer && (
@@ -2477,7 +2549,24 @@ export function StudentsTab({
                           </p>
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap">
-                          <StatusBadge status={st.status} />
+                          <div className="flex flex-col items-start gap-1">
+                            <StatusBadge status={st.status} />
+                            {st.status === 'Checked-Out' &&
+                              resolveCheckOutReason(st.checkOutReason) && (
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 text-[10px] font-semibold border rounded-md whitespace-nowrap ${getCheckOutReasonBadgeStyle(
+                                    st.checkOutReason
+                                  )}`}
+                                  title={
+                                    st.checkOutNotes
+                                      ? `${st.checkOutReason}: ${st.checkOutNotes}`
+                                      : st.checkOutReason
+                                  }
+                                >
+                                  {getCheckOutReasonShortLabel(st.checkOutReason)}
+                                </span>
+                              )}
+                          </div>
                         </td>
                         <td className="py-3 px-4">
                           <p className="text-xs text-slate-700 truncate max-w-[140px]">
@@ -2895,18 +2984,52 @@ export function StudentsTab({
                     />
                   </div>
                   {regStatus === 'Checked-Out' && (
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Check-Out Date
-                      </label>
-                      <input
-                        type="date"
-                        required
-                        value={regCheckOutDate}
-                        onChange={(e) => setRegCheckOutDate(e.target.value)}
-                        className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
-                      />
-                    </div>
+                    <>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Check-Out Date
+                        </label>
+                        <input
+                          type="date"
+                          required
+                          value={regCheckOutDate}
+                          onChange={(e) => setRegCheckOutDate(e.target.value)}
+                          className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Check-Out Reason
+                        </label>
+                        <select
+                          required
+                          value={regCheckOutReason}
+                          onChange={(e) =>
+                            setRegCheckOutReason(e.target.value as CheckOutReason)
+                          }
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        >
+                          {CHECK_OUT_REASONS.map((r) => (
+                            <option key={r.value} value={r.value}>
+                              {r.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Check-Out Remarks (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={240}
+                          value={regCheckOutNotes}
+                          onChange={(e) => setRegCheckOutNotes(e.target.value)}
+                          placeholder="Optional departure notes"
+                          className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        />
+                      </div>
+                    </>
                   )}
                 </div>
 
@@ -3414,17 +3537,84 @@ export function StudentsTab({
                   )}
 
                 {editStatus === 'Checked-Out' && (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Check-Out Date (YYYY-MM-DD)
-                    </label>
-                    <input
-                      type="date"
-                      required
-                      value={editCheckOutDate}
-                      onChange={(e) => setEditCheckOutDate(e.target.value)}
-                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
-                    />
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Check-Out Date (YYYY-MM-DD)
+                        </label>
+                        <input
+                          type="date"
+                          required
+                          value={editCheckOutDate}
+                          onChange={(e) => setEditCheckOutDate(e.target.value)}
+                          className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Check-Out Reason
+                        </label>
+                        <select
+                          required
+                          value={editCheckOutReason}
+                          onChange={(e) => {
+                            const nextReason = e.target.value as CheckOutReason | '';
+                            setEditCheckOutReason(nextReason);
+                            if (nextReason !== 'MIA') {
+                              setEditForfeitDepositForMia(false);
+                            }
+                          }}
+                          className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                        >
+                          <option value="">Select Check-Out Reason...</option>
+                          {CHECK_OUT_REASONS.map((r) => (
+                            <option key={r.value} value={r.value}>
+                              {r.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Check-Out Remarks (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={editCheckOutNotes}
+                        onChange={(e) => setEditCheckOutNotes(e.target.value)}
+                        placeholder="Optional remarks — e.g. last seen date, key status, or moving details"
+                        className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                      />
+                    </div>
+
+                    {editCheckOutReason === 'MIA' &&
+                      (Number(editDepositPaid) > 0 || editingStudent.depositPaid > 0) &&
+                      editDepositDisposition === 'Held' && (
+                        <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editForfeitDepositForMia}
+                            onChange={(e) =>
+                              setEditForfeitDepositForMia(e.target.checked)
+                            }
+                            className="mt-0.5 h-4 w-4 rounded border-red-300 text-red-700 focus:ring-red-600"
+                          />
+                          <span>
+                            Mark paid deposit (
+                            <strong>
+                              {formatRM(
+                                Number(editDepositPaid) || editingStudent.depositPaid
+                              )}
+                            </strong>
+                            ) as <strong>Forfeited (Usable by GIS)</strong> due to MIA
+                            / breach of stay
+                          </span>
+                        </label>
+                      )}
                   </div>
                 )}
 

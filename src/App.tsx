@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, doc, onSnapshot } from 'firebase/firestore';
 import {
@@ -11,10 +11,13 @@ import {
 } from './lib/firebase';
 import {
   loadSampleGisData,
+  removePresenceSession,
+  subscribeToActiveSessions,
   syncStaffProfile,
   syncStaffUserRecord,
+  upsertPresenceHeartbeat,
 } from './lib/hostelService';
-import type { Payment, Room, StaffUser, Student, TabKey } from './types/hostel';
+import type { ActiveSession, Payment, Room, StaffUser, Student, TabKey } from './types/hostel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignInScreen } from './components/SignInScreen';
 import { Sidebar, type SidebarMode } from './components/Sidebar';
@@ -27,6 +30,7 @@ import { ReportsTab } from './components/ReportsTab';
 import { UserManagementTab } from './components/UserManagementTab';
 
 const SIDEBAR_MODE_STORAGE_KEY = 'gis_hostel_sidebar_mode';
+const PRESENCE_SESSION_STORAGE_KEY = 'gis_presence_session_id';
 
 function readStoredSidebarMode(): SidebarMode {
   try {
@@ -38,6 +42,23 @@ function readStoredSidebarMode(): SidebarMode {
     // Ignore storage access errors
   }
   return 'expanded';
+}
+
+function getOrCreatePresenceSessionId(): string {
+  try {
+    const existing = window.sessionStorage.getItem(PRESENCE_SESSION_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9_\-]{6,128}$/.test(existing)) {
+      return existing;
+    }
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `sess_${crypto.randomUUID().replace(/-/g, '')}`
+        : `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(PRESENCE_SESSION_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
 }
 
 function HostelPortal() {
@@ -73,6 +94,11 @@ function HostelPortal() {
   const [students, setStudents] = useState<Student[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
   const [staffUsers, setStaffUsers] = useState<StaffUser[]>([]);
+  const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([]);
+
+  const presenceSessionIdRef = useRef<string>(getOrCreatePresenceSessionId());
+  const activeTabRef = useRef<TabKey>(activeTab);
+  const presenceInitializedRef = useRef<boolean>(false);
 
   const [roomsLoaded, setRoomsLoaded] = useState(false);
   const [studentsLoaded, setStudentsLoaded] = useState(false);
@@ -285,6 +311,107 @@ function HostelPortal() {
     };
   }, [authReady, user?.uid, currentStaffUser?.active, currentStaffUser?.role]);
 
+  const effectiveTab: TabKey =
+    activeTab === 'users' && currentStaffUser?.role !== 'Master Admin'
+      ? 'dashboard'
+      : activeTab;
+  activeTabRef.current = effectiveTab;
+
+  // Presence Heartbeat Lifecycle (for all authenticated active staff)
+  useEffect(() => {
+    if (!authReady || !user || !currentStaffUser?.active) {
+      presenceInitializedRef.current = false;
+      return;
+    }
+
+    const sessionId = presenceSessionIdRef.current;
+    const profile = {
+      uid: user.uid,
+      email: currentStaffUser.email || user.email || '',
+      fullName:
+        currentStaffUser.fullName ||
+        user.displayName ||
+        user.email?.split('@')[0] ||
+        'GIS Staff',
+      role: currentStaffUser.role,
+    };
+
+    presenceInitializedRef.current = true;
+    void upsertPresenceHeartbeat(sessionId, profile, activeTabRef.current);
+
+    const intervalId = window.setInterval(() => {
+      void upsertPresenceHeartbeat(sessionId, profile, activeTabRef.current);
+    }, 45_000);
+
+    const handleBeforeUnload = () => {
+      void removePresenceSession(sessionId);
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    return () => {
+      presenceInitializedRef.current = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      void removePresenceSession(sessionId);
+    };
+  }, [
+    authReady,
+    user?.uid,
+    currentStaffUser?.active,
+    currentStaffUser?.email,
+    currentStaffUser?.fullName,
+    currentStaffUser?.role,
+  ]);
+
+  // Immediate heartbeat when activeTab changes
+  useEffect(() => {
+    if (
+      !authReady ||
+      !user ||
+      !currentStaffUser?.active ||
+      !presenceInitializedRef.current
+    ) {
+      return;
+    }
+    void upsertPresenceHeartbeat(
+      presenceSessionIdRef.current,
+      {
+        uid: user.uid,
+        email: currentStaffUser.email || user.email || '',
+        fullName:
+          currentStaffUser.fullName ||
+          user.displayName ||
+          user.email?.split('@')[0] ||
+          'GIS Staff',
+        role: currentStaffUser.role,
+      },
+      effectiveTab
+    );
+  }, [
+    effectiveTab,
+    authReady,
+    user?.uid,
+    currentStaffUser?.active,
+    currentStaffUser?.email,
+    currentStaffUser?.fullName,
+    currentStaffUser?.role,
+  ]);
+
+  // Master Admin-only real-time presence listener
+  useEffect(() => {
+    if (
+      !authReady ||
+      !user ||
+      !currentStaffUser?.active ||
+      currentStaffUser.role !== 'Master Admin'
+    ) {
+      setActiveSessions([]);
+      return;
+    }
+
+    return subscribeToActiveSessions(setActiveSessions);
+  }, [authReady, user?.uid, currentStaffUser?.active, currentStaffUser?.role]);
+
   const dataLoading = !roomsLoaded || !studentsLoaded || !paymentsLoaded;
   const isDatabaseEmpty =
     !dataLoading &&
@@ -346,10 +473,6 @@ function HostelPortal() {
   }
 
   const staffEmail = currentStaffUser.email || user.email || '';
-  const effectiveTab: TabKey =
-    activeTab === 'users' && currentStaffUser.role !== 'Master Admin'
-      ? 'dashboard'
-      : activeTab;
 
   return (
     <div className="min-h-screen bg-slate-50 flex app-print-shell print:block print:min-h-0 print:h-auto print:overflow-visible print:bg-white">
@@ -369,12 +492,17 @@ function HostelPortal() {
           activeTab={effectiveTab}
           user={user}
           staffUser={currentStaffUser}
+          activeSessions={activeSessions}
           isDatabaseEmpty={isDatabaseEmpty}
           seedingData={seedingData}
           onLoadSampleData={handleLoadSampleData}
           onSignOut={() => {
             setAuthNotice(null);
-            void signOutStaff();
+            void removePresenceSession(presenceSessionIdRef.current).finally(
+              () => {
+                void signOutStaff();
+              }
+            );
           }}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           sidebarMode={sidebarMode}

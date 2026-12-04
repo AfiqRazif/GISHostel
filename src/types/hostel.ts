@@ -23,6 +23,11 @@ export type RebateReason =
   | 'Other';
 export type ProgramType = 'Diploma' | 'SKM' | 'DiFFER' | 'Other';
 export type StudentStatus = 'Active' | 'Checked-Out' | 'Suspended';
+export type CheckOutReason =
+  | 'Active - Moving Out'
+  | 'Ended Studies'
+  | 'MIA'
+  | 'Other';
 export type DepositDisposition = 'Held' | 'Refunded' | 'Forfeited';
 export type PaymentType =
   | 'Monthly Rent'
@@ -95,6 +100,32 @@ export const STUDENT_STATUSES: StudentStatus[] = [
   'Active',
   'Checked-Out',
   'Suspended',
+];
+export const CHECK_OUT_REASONS: Array<{
+  value: CheckOutReason;
+  label: string;
+  shortLabel: string;
+}> = [
+  {
+    value: 'Active - Moving Out',
+    label: 'Active Student — Moving Out of Hostel',
+    shortLabel: 'Moving Out',
+  },
+  {
+    value: 'Ended Studies',
+    label: 'Ended Studies / Completed Programme',
+    shortLabel: 'Ended Studies',
+  },
+  {
+    value: 'MIA',
+    label: 'MIA (Missing in Action — Unofficial Departure)',
+    shortLabel: 'MIA',
+  },
+  {
+    value: 'Other',
+    label: 'Other / Special Case',
+    shortLabel: 'Other',
+  },
 ];
 export const DEPOSIT_DISPOSITIONS: DepositDisposition[] = [
   'Held',
@@ -184,6 +215,7 @@ export const FIELD_LIMITS = {
   statusNote: { min: 0, max: 160 },
   rebateReason: { min: 0, max: 64 },
   upfrontFeeNotes: { min: 0, max: 240 },
+  checkOutNotes: { min: 0, max: 240 },
 } as const;
 
 export interface Room {
@@ -234,6 +266,8 @@ export interface Student {
   hostelLocation: ResidentHostelLocation;
   checkInDate: string;
   checkOutDate: string | null;
+  checkOutReason?: CheckOutReason;
+  checkOutNotes?: string;
   expectedDeposit?: number;
   depositPaid: number;
   depositDisposition?: DepositDisposition;
@@ -300,6 +334,16 @@ export interface StaffUser {
   createdAt: Timestamp | null;
   updatedBy?: string;
   updatedAt?: Timestamp | null;
+}
+
+export interface ActiveSession {
+  sessionId: string;
+  uid: string;
+  email: string;
+  fullName: string;
+  role: StaffRole;
+  activeTab: TabKey;
+  lastSeen: Timestamp | null;
 }
 
 export interface SegmentBillingBreakdown {
@@ -397,6 +441,49 @@ export function resolveDepositDisposition(
     return disposition;
   }
   return 'Held';
+}
+
+export function resolveCheckOutReason(
+  reason: string | null | undefined
+): CheckOutReason | undefined {
+  if (
+    reason === 'Active - Moving Out' ||
+    reason === 'Ended Studies' ||
+    reason === 'MIA' ||
+    reason === 'Other'
+  ) {
+    return reason;
+  }
+  return undefined;
+}
+
+export function getCheckOutReasonShortLabel(
+  reason: string | null | undefined
+): string {
+  const resolved = resolveCheckOutReason(reason);
+  if (!resolved) return '';
+  return (
+    CHECK_OUT_REASONS.find((item) => item.value === resolved)?.shortLabel ||
+    resolved
+  );
+}
+
+export function getCheckOutReasonBadgeStyle(
+  reason: string | null | undefined
+): string {
+  const resolved = resolveCheckOutReason(reason);
+  switch (resolved) {
+    case 'MIA':
+      return 'bg-red-50 text-red-800 border-red-200';
+    case 'Active - Moving Out':
+      return 'bg-blue-50 text-blue-900 border-blue-200';
+    case 'Ended Studies':
+      return 'bg-slate-100 text-slate-700 border-slate-300';
+    case 'Other':
+      return 'bg-amber-50 text-amber-800 border-amber-200';
+    default:
+      return 'bg-slate-100 text-slate-600 border-slate-200';
+  }
 }
 
 export function getRentRefundWaivedAmount(p: Pick<Payment, 'amount' | 'waivedAmount' | 'applyLeniencyWaiver'>): number {

@@ -16,8 +16,11 @@ import {
   DATE_REGEX,
   DepositDisposition,
   formatRM,
+  getCheckOutReasonBadgeStyle,
+  getCheckOutReasonShortLabel,
   getLocationPrefix,
   getRentRefundWaivedAmount,
+  resolveCheckOutReason,
   resolveOccupantType,
   getTodayISO,
   HOSTEL_LOCATIONS,
@@ -1196,6 +1199,14 @@ export function ReportsTab({
       'Phone / Contact': r.student.phone || '-',
       'Emergency Contact': r.student.emergencyContact || '-',
       Status: r.student.status,
+      'Check-Out Reason':
+        r.student.status === 'Checked-Out'
+          ? resolveCheckOutReason(r.student.checkOutReason) || '-'
+          : '-',
+      'Check-Out Notes':
+        r.student.status === 'Checked-Out'
+          ? r.student.checkOutNotes || '-'
+          : '-',
       'Current / Last Unit': r.currentOrLastUnit,
       'Hostel Location': r.hostelLocation,
       'Unpaid / Partial Months': r.unpaidMonthsBreakdown,
@@ -1216,6 +1227,8 @@ export function ReportsTab({
       { wch: 18 },
       { wch: 28 },
       { wch: 14 },
+      { wch: 22 },
+      { wch: 28 },
       { wch: 18 },
       { wch: 24 },
       { wch: 38 },
@@ -2362,7 +2375,7 @@ export function ReportsTab({
                               </div>
                             )}
                           </td>
-                          <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
+                          <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1 print:whitespace-normal">
                             <span
                               className={`font-medium ${
                                 row.student.status === 'Active'
@@ -2374,6 +2387,23 @@ export function ReportsTab({
                             >
                               {row.student.status}
                             </span>
+                            {row.student.status === 'Checked-Out' &&
+                              resolveCheckOutReason(row.student.checkOutReason) && (
+                                <span
+                                  className={`mt-1 block w-fit px-1.5 py-0.5 text-[10px] font-semibold rounded border print:text-[9px] print:px-1 ${getCheckOutReasonBadgeStyle(
+                                    row.student.checkOutReason
+                                  )}`}
+                                  title={
+                                    row.student.checkOutNotes
+                                      ? `${row.student.checkOutReason}: ${row.student.checkOutNotes}`
+                                      : row.student.checkOutReason
+                                  }
+                                >
+                                  {getCheckOutReasonShortLabel(
+                                    row.student.checkOutReason
+                                  )}
+                                </span>
+                              )}
                           </td>
                           <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1 print:whitespace-normal">
                             <div className="font-mono font-medium text-slate-900">

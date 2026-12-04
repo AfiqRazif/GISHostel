@@ -2,10 +2,12 @@ import type { User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -20,12 +22,14 @@ import {
   OperationType,
 } from './firebase';
 import {
+  ActiveSession,
   AssignableOccupancyMode,
   buildRoomId,
   BulkArrearsAllocationItem,
   BulkArrearsAllocationResult,
   calculateFirstMonthDefaults,
   calculateStudentBilling,
+  CheckOutReason,
   DATE_REGEX,
   DepositDisposition,
   extractUsernameFromEmail,
@@ -61,6 +65,7 @@ import {
   ResidentOccupancyMode,
   ResidentType,
   resolveBedsOccupiedCount,
+  resolveCheckOutReason,
   resolveDepositDisposition,
   resolveOccupantType,
   Room,
@@ -72,6 +77,7 @@ import {
   Student,
   StudentStatus,
   subtractOneDayISO,
+  TabKey,
   toLegacyResidentType,
   UnpaidMonthsSummary,
 } from '../types/hostel';
@@ -1002,6 +1008,8 @@ export interface RegisterStudentInput {
   status: 'Active' | 'Checked-Out';
   checkInDate: string;
   checkOutDate: string | null;
+  checkOutReason?: CheckOutReason;
+  checkOutNotes?: string;
   depositPaid: number;
   expectedDeposit?: number;
   depositPaidNow?: number;
@@ -1133,6 +1141,15 @@ export async function registerStudent(
     throw new Error('Selected room is no longer Vacant. Please choose another available bed.');
   }
 
+  const regCheckOutReason =
+    input.status === 'Checked-Out'
+      ? resolveCheckOutReason(input.checkOutReason) || 'Ended Studies'
+      : undefined;
+  const regCheckOutNotes =
+    input.status === 'Checked-Out'
+      ? (input.checkOutNotes || '').trim().slice(0, FIELD_LIMITS.checkOutNotes.max)
+      : '';
+
   const studentRef = doc(db, 'students', studentId);
   let blockedSiblings: string[] = [];
   const createdReceiptNumbers: string[] = [];
@@ -1247,6 +1264,12 @@ export async function registerStudent(
         hostelLocation: 'Unassigned',
         checkInDate: input.checkInDate,
         checkOutDate: input.status === 'Checked-Out' ? input.checkOutDate : null,
+        ...(input.status === 'Checked-Out' && regCheckOutReason
+          ? {
+              checkOutReason: regCheckOutReason,
+              checkOutNotes: regCheckOutNotes,
+            }
+          : {}),
         expectedDeposit,
         depositPaid,
         depositDisposition: 'Held' as DepositDisposition,
@@ -1348,6 +1371,12 @@ export async function registerStudent(
       hostelLocation: selectedRoom.location,
       checkInDate: input.checkInDate,
       checkOutDate: input.status === 'Checked-Out' ? input.checkOutDate : null,
+      ...(input.status === 'Checked-Out' && regCheckOutReason
+        ? {
+            checkOutReason: regCheckOutReason,
+            checkOutNotes: regCheckOutNotes,
+          }
+        : {}),
       expectedDeposit,
       depositPaid,
       depositDisposition: 'Held' as DepositDisposition,
@@ -1400,6 +1429,9 @@ export interface UpdateStudentInput {
   status: StudentStatus;
   checkInDate: string;
   checkOutDate: string | null;
+  checkOutReason?: CheckOutReason;
+  checkOutNotes?: string;
+  forfeitDepositForMia?: boolean;
   depositPaid: number;
   depositDisposition?: DepositDisposition;
   depositDispositionDate?: string;
@@ -1496,7 +1528,7 @@ export async function updateStudentRecord(
   )
     .trim()
     .slice(0, FIELD_LIMITS.upfrontFeeNotes.max);
-  const depositDisposition = resolveDepositDisposition(
+  let depositDisposition = resolveDepositDisposition(
     input.depositDisposition !== undefined
       ? input.depositDisposition
       : currentStudent.depositDisposition
@@ -1508,12 +1540,12 @@ export async function updateStudentRecord(
   )
     .trim()
     .slice(0, 10);
-  const depositDispositionDate =
+  let depositDispositionDate =
     depositDisposition === 'Held' ? '' : rawDispDate;
   if (depositDispositionDate && !DATE_REGEX.test(depositDispositionDate)) {
     throw new Error('Deposit Disposition Date must be in YYYY-MM-DD format.');
   }
-  const depositDispositionNotes =
+  let depositDispositionNotes =
     depositDisposition === 'Held'
       ? ''
       : (
@@ -1530,12 +1562,44 @@ export async function updateStudentRecord(
   if (!DATE_REGEX.test(input.checkInDate)) {
     throw new Error('Check-In Date must be in YYYY-MM-DD format.');
   }
+  let resolvedCheckOutReason: CheckOutReason | undefined;
+  let cleanCheckOutNotes = '';
   if (input.status === 'Checked-Out') {
     if (!input.checkOutDate || !DATE_REGEX.test(input.checkOutDate)) {
       throw new Error('A valid Check-Out Date (YYYY-MM-DD) is required when checking out a resident.');
     }
     if (input.checkOutDate < input.checkInDate) {
       throw new Error('Check-Out Date cannot be earlier than Check-In Date.');
+    }
+    resolvedCheckOutReason =
+      input.checkOutReason !== undefined
+        ? resolveCheckOutReason(input.checkOutReason)
+        : resolveCheckOutReason(currentStudent.checkOutReason);
+    if (
+      (currentStudent.status !== 'Checked-Out' || input.checkOutReason !== undefined) &&
+      !resolvedCheckOutReason
+    ) {
+      throw new Error('Please select a Check-Out Reason.');
+    }
+    cleanCheckOutNotes = (
+      input.checkOutNotes !== undefined
+        ? input.checkOutNotes
+        : currentStudent.checkOutNotes || ''
+    )
+      .trim()
+      .slice(0, FIELD_LIMITS.checkOutNotes.max);
+
+    if (
+      resolvedCheckOutReason === 'MIA' &&
+      input.forfeitDepositForMia &&
+      depositPaid > 0 &&
+      depositDisposition === 'Held'
+    ) {
+      depositDisposition = 'Forfeited';
+      depositDispositionDate = input.checkOutDate || getTodayISO();
+      if (!depositDispositionNotes) {
+        depositDispositionNotes = 'Forfeited due to MIA / breach of stay';
+      }
     }
   }
 
@@ -1598,6 +1662,8 @@ export async function updateStudentRecord(
         status: 'Checked-Out',
         checkInDate: input.checkInDate,
         checkOutDate: input.checkOutDate,
+        checkOutReason: resolvedCheckOutReason,
+        checkOutNotes: cleanCheckOutNotes,
         expectedDeposit,
         depositPaid,
         depositDisposition,
@@ -1682,6 +1748,8 @@ export async function updateStudentRecord(
         program: input.program,
         status: 'Active',
         checkOutDate: null,
+        checkOutReason: deleteField(),
+        checkOutNotes: deleteField(),
         checkInDate: input.checkInDate,
         assignedRoomId: input.newRoom.roomId,
         hostelLocation: input.newRoom.location,
@@ -1905,6 +1973,17 @@ export async function updateStudentRecord(
       status: input.status,
       checkInDate: input.checkInDate,
       checkOutDate: input.status === 'Checked-Out' ? input.checkOutDate : null,
+      ...(input.status === 'Checked-Out'
+        ? {
+            ...(resolvedCheckOutReason
+              ? { checkOutReason: resolvedCheckOutReason }
+              : {}),
+            checkOutNotes: cleanCheckOutNotes,
+          }
+        : {
+            checkOutReason: deleteField(),
+            checkOutNotes: deleteField(),
+          }),
       assignedRoomId: targetRoomId,
       hostelLocation: targetLocation,
       expectedDeposit,
@@ -5170,4 +5249,101 @@ export async function batchCreatePastPayments(
     handleFirestoreError(error, OperationType.WRITE, 'payments');
   }
 }
+
+export const PRESENCE_ACTIVE_WINDOW_MS = 120 * 1000;
+
+export async function upsertPresenceHeartbeat(
+  sessionId: string,
+  userProfile: Pick<StaffUser, 'uid' | 'email' | 'fullName' | 'role'>,
+  activeTab: TabKey
+): Promise<void> {
+  const cleanSessionId = sanitizeIdSegment(sessionId).slice(0, 128);
+  if (!cleanSessionId || !userProfile?.uid) return;
+
+  const cleanEmail = (userProfile.email || '').trim().slice(0, 160);
+  const cleanName =
+    (userProfile.fullName || cleanEmail.split('@')[0] || 'GIS Staff')
+      .trim()
+      .slice(0, 120) || 'GIS Staff';
+
+  try {
+    await setDoc(doc(db, 'presence', cleanSessionId), {
+      sessionId: cleanSessionId,
+      uid: userProfile.uid,
+      email: cleanEmail || 'staff@gisnilai.local',
+      fullName: cleanName,
+      role: userProfile.role,
+      activeTab,
+      lastSeen: serverTimestamp(),
+    });
+  } catch (error) {
+    console.warn('Presence heartbeat skipped:', error);
+  }
+}
+
+export async function removePresenceSession(sessionId: string): Promise<void> {
+  const cleanSessionId = sanitizeIdSegment(sessionId).slice(0, 128);
+  if (!cleanSessionId) return;
+  try {
+    await deleteDoc(doc(db, 'presence', cleanSessionId));
+  } catch {
+    // Session may already be removed or auth already signed out
+  }
+}
+
+function filterRecentPresenceSessions(raw: ActiveSession[]): ActiveSession[] {
+  const nowMs = Date.now();
+  return raw
+    .filter((session) => {
+      if (!session.lastSeen) return true;
+      const lastSeenMs =
+        typeof session.lastSeen.toMillis === 'function'
+          ? session.lastSeen.toMillis()
+          : 0;
+      return nowMs - lastSeenMs <= PRESENCE_ACTIVE_WINDOW_MS;
+    })
+    .sort((a, b) => {
+      const aMs =
+        a.lastSeen && typeof a.lastSeen.toMillis === 'function'
+          ? a.lastSeen.toMillis()
+          : Date.now();
+      const bMs =
+        b.lastSeen && typeof b.lastSeen.toMillis === 'function'
+          ? b.lastSeen.toMillis()
+          : Date.now();
+      return bMs - aMs;
+    });
+}
+
+export function subscribeToActiveSessions(
+  callback: (sessions: ActiveSession[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  let latestRawSessions: ActiveSession[] = [];
+
+  const unsub = onSnapshot(
+    collection(db, 'presence'),
+    (snap) => {
+      latestRawSessions = snap.docs.map((d) => d.data() as ActiveSession);
+      callback(filterRecentPresenceSessions(latestRawSessions));
+    },
+    (error) => {
+      if (onError) {
+        onError(error);
+      } else {
+        console.warn('Presence subscription error:', error);
+      }
+    }
+  );
+
+  const pruneTimer = window.setInterval(() => {
+    callback(filterRecentPresenceSessions(latestRawSessions));
+  }, 15_000);
+
+  return () => {
+    unsub();
+    window.clearInterval(pruneTimer);
+  };
+}
+
 

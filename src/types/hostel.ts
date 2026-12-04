@@ -199,6 +199,7 @@ export const PAYMENT_STATUSES: PaymentStatus[] = [
 export const ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 export const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 export const MONTH_REGEX = /^\d{4}-\d{2}$/;
+export const HOSTEL_OPERATION_START_MONTH = '2025-05';
 
 export const FIELD_LIMITS = {
   roomId: { min: 3, max: 64 },
@@ -236,6 +237,8 @@ export interface Room {
   currentStudentName: string | null;
   statusNote?: string | null;
   exclusiveResidentId?: string | null;
+  availableFrom?: string | null;
+  createdAt?: Timestamp | string | null;
   updatedBy: string;
   updatedAt: Timestamp | null;
 }
@@ -793,6 +796,60 @@ export function enumerateMonthsISO(startYM: string, endYM: string): string[] {
     guard += 1;
   }
   return out;
+}
+
+export function getRoomCommissionMonth(
+  room: Pick<Room, 'availableFrom' | 'createdAt'>,
+  operationStartMonth = HOSTEL_OPERATION_START_MONTH
+): string {
+  const cleanStart = MONTH_REGEX.test(operationStartMonth)
+    ? operationStartMonth
+    : HOSTEL_OPERATION_START_MONTH;
+
+  let candidate = '';
+  if (typeof room.availableFrom === 'string') {
+    const trimmed = room.availableFrom.trim();
+    if (MONTH_REGEX.test(trimmed)) {
+      candidate = trimmed;
+    } else if (DATE_REGEX.test(trimmed)) {
+      candidate = trimmed.slice(0, 7);
+    }
+  } else if (room.createdAt) {
+    if (typeof room.createdAt === 'string') {
+      const trimmed = room.createdAt.trim();
+      if (MONTH_REGEX.test(trimmed)) {
+        candidate = trimmed;
+      } else if (DATE_REGEX.test(trimmed.slice(0, 10))) {
+        candidate = trimmed.slice(0, 7);
+      }
+    } else if (typeof room.createdAt.toDate === 'function') {
+      const dt = room.createdAt.toDate();
+      if (!Number.isNaN(dt.getTime())) {
+        const y = dt.getFullYear();
+        const m = String(dt.getMonth() + 1).padStart(2, '0');
+        candidate = `${y}-${m}`;
+      }
+    }
+  }
+
+  if (candidate && MONTH_REGEX.test(candidate) && candidate > cleanStart) {
+    return candidate;
+  }
+  return cleanStart;
+}
+
+export function clampReportMonthIndices(
+  year: number,
+  monthIndices: number[],
+  operationStartMonth = HOSTEL_OPERATION_START_MONTH
+): number[] {
+  const cleanStart = MONTH_REGEX.test(operationStartMonth)
+    ? operationStartMonth
+    : HOSTEL_OPERATION_START_MONTH;
+  return monthIndices.filter((mIdx) => {
+    const ym = `${year}-${String(mIdx + 1).padStart(2, '0')}`;
+    return ym >= cleanStart;
+  });
 }
 
 export function getNormalizedStayHistory(student: Student): StayHistorySegment[] {

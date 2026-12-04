@@ -15,6 +15,7 @@ import {
   calculateResidentBilling,
   CHECK_OUT_REASONS,
   CheckOutReason,
+  clampReportMonthIndices,
   DATE_REGEX,
   DepositDisposition,
   formatRM,
@@ -22,13 +23,16 @@ import {
   getCheckOutReasonShortLabel,
   getLocationPrefix,
   getRentRefundWaivedAmount,
+  getRoomCommissionMonth,
   resolveCheckOutReason,
   resolveOccupantType,
   getTodayISO,
   HOSTEL_LOCATIONS,
+  HOSTEL_OPERATION_START_MONTH,
   HostelLocation,
   isCashPaymentType,
   isSettledPaymentStatus,
+  MONTH_REGEX,
   Payment,
   ResidentHostelLocation,
   Room,
@@ -83,6 +87,8 @@ interface MonthCellData {
   tenantCount: number;
   expected: number;
   actual: number;
+  optimal: number;
+  availableBeds: number;
 }
 
 interface UnitSummaryRow {
@@ -98,6 +104,7 @@ interface UnitSummaryRow {
   standardMonthlyRate: number;
   optimalMonthlyRent: number;
   months: MonthCellData[]; // length 12
+  periodOptimalPotential: number;
   periodExpected: number;
   periodActual: number;
   periodOutstanding: number;
@@ -108,8 +115,12 @@ interface UnitSummaryRow {
 
 interface SectionTotals {
   totalBeds: number;
+  activeMonthCount: number;
+  avgOccupancyPct: number;
   optimalMonthlyRent: number;
   optimalPeriodPotential: number;
+  monthlyOptimal: number[];
+  monthlyAvailableBeds: number[];
   monthlyExpected: number[];
   monthlyActual: number[];
   monthlyTenants: number[];
@@ -153,28 +164,47 @@ function computeSectionTotals(
   const monthlyExpected = Array.from({ length: 12 }, () => 0);
   const monthlyActual = Array.from({ length: 12 }, () => 0);
   const monthlyTenants = Array.from({ length: 12 }, () => 0);
+  const monthlyOptimal = Array.from({ length: 12 }, () => 0);
+  const monthlyAvailableBeds = Array.from({ length: 12 }, () => 0);
 
   let totalBeds = 0;
   let optimalMonthlyRent = 0;
+  let optimalPeriodPotential = 0;
   let totalExpected = 0;
   let totalActual = 0;
+  let totalOccupiedBedMonths = 0;
+  let totalAvailableBedMonths = 0;
 
   for (const row of rows) {
     totalBeds += row.totalBeds;
     optimalMonthlyRent += row.optimalMonthlyRent;
+    optimalPeriodPotential += row.periodOptimalPotential;
     totalExpected += row.periodExpected;
     totalActual += row.periodActual;
     for (const idx of monthIndices) {
       monthlyExpected[idx] += row.months[idx].expected;
       monthlyActual[idx] += row.months[idx].actual;
       monthlyTenants[idx] += row.months[idx].tenantCount;
+      monthlyOptimal[idx] += row.months[idx].optimal;
+      monthlyAvailableBeds[idx] += row.months[idx].availableBeds;
+      totalOccupiedBedMonths += row.months[idx].tenantCount;
+      totalAvailableBedMonths += row.months[idx].availableBeds;
     }
   }
 
+  const avgOccupancyPct =
+    totalAvailableBedMonths > 0
+      ? Math.round((totalOccupiedBedMonths / totalAvailableBedMonths) * 1000) / 10
+      : 0;
+
   return {
     totalBeds,
+    activeMonthCount: monthIndices.length,
+    avgOccupancyPct,
     optimalMonthlyRent: roundMoney(optimalMonthlyRent),
-    optimalPeriodPotential: roundMoney(optimalMonthlyRent * monthIndices.length),
+    optimalPeriodPotential: roundMoney(optimalPeriodPotential),
+    monthlyOptimal: monthlyOptimal.map(roundMoney),
+    monthlyAvailableBeds,
     monthlyExpected: monthlyExpected.map(roundMoney),
     monthlyActual: monthlyActual.map(roundMoney),
     monthlyTenants,
@@ -248,6 +278,9 @@ export function ReportsTab({
     'All' | HostelLocation
   >('All');
   const [monthRange, setMonthRange] = useState<MonthRangeKey>('FULL');
+  const [operationStartMonth, setOperationStartMonth] = useState<string>(
+    HOSTEL_OPERATION_START_MONTH
+  );
 
   // Sub-View 2 filters
   const [defaulterLocation, setDefaulterLocation] = useState<
@@ -272,16 +305,23 @@ export function ReportsTab({
   const [upfrontFeeFilter, setUpfrontFeeFilter] =
     useState<UpfrontFeeFilterMode>('all');
 
+  const effectiveOperationStartMonth = MONTH_REGEX.test(operationStartMonth)
+    ? operationStartMonth
+    : HOSTEL_OPERATION_START_MONTH;
+  const operationStartYear =
+    Number.parseInt(effectiveOperationStartMonth.slice(0, 4), 10) || 2025;
+
   const availableYears = useMemo(() => {
     const yearSet = new Set<number>([
-      currentYear - 1,
-      currentYear,
-      currentYear + 1,
+      Math.max(operationStartYear, currentYear - 1),
+      Math.max(operationStartYear, currentYear),
+      Math.max(operationStartYear, currentYear + 1),
+      operationStartYear,
     ]);
     const extractYear = (d: string | null | undefined) => {
       if (!d || d.length < 4) return;
       const y = Number.parseInt(d.slice(0, 4), 10);
-      if (!Number.isNaN(y) && y >= 2020 && y <= 2035) {
+      if (!Number.isNaN(y) && y >= operationStartYear && y <= 2035) {
         yearSet.add(y);
       }
     };
@@ -299,22 +339,83 @@ export function ReportsTab({
       extractYear(p.billingMonth);
       extractYear(p.paymentDate);
     }
-    return Array.from(yearSet).sort((a, b) => b - a);
-  }, [students, payments, currentYear]);
+    return Array.from(yearSet)
+      .filter((y) => y >= operationStartYear)
+      .sort((a, b) => b - a);
+  }, [students, payments, currentYear, operationStartYear]);
 
-  const visibleMonthIndices = useMemo(() => {
+  const effectiveSelectedYear = Math.max(selectedYear, operationStartYear);
+
+  const rawMonthIndices = useMemo(() => {
     if (monthRange === 'H1') return [0, 1, 2, 3, 4, 5];
     if (monthRange === 'H2') return [6, 7, 8, 9, 10, 11];
     return [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
   }, [monthRange]);
 
+  const visibleMonthIndices = useMemo(
+    () =>
+      clampReportMonthIndices(
+        effectiveSelectedYear,
+        rawMonthIndices,
+        effectiveOperationStartMonth
+      ),
+    [effectiveSelectedYear, rawMonthIndices, effectiveOperationStartMonth]
+  );
+
+  const operatingPeriodInfo = useMemo(() => {
+    const shortTitleMonths = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    const excludedPreOperationCount =
+      rawMonthIndices.length - visibleMonthIndices.length;
+
+    if (visibleMonthIndices.length === 0) {
+      return {
+        excludedPreOperationCount,
+        shortRangeLabel: 'PRE-OP',
+        operatingPeriodText: `Pre-Operation Period (${effectiveSelectedYear} · 0 Months; Starts ${effectiveOperationStartMonth})`,
+      };
+    }
+
+    const firstIdx = visibleMonthIndices[0];
+    const lastIdx = visibleMonthIndices[visibleMonthIndices.length - 1];
+    const firstTitle = `${shortTitleMonths[firstIdx]} ${effectiveSelectedYear}`;
+    const lastTitle = `${shortTitleMonths[lastIdx]} ${effectiveSelectedYear}`;
+    const shortRangeLabel =
+      firstIdx === lastIdx
+        ? MONTH_LABELS[firstIdx]
+        : `${MONTH_LABELS[firstIdx]}–${MONTH_LABELS[lastIdx]}`;
+
+    return {
+      excludedPreOperationCount,
+      shortRangeLabel,
+      operatingPeriodText: `Operating Period: ${firstTitle} – ${lastTitle} (${visibleMonthIndices.length} Month${visibleMonthIndices.length === 1 ? '' : 's'})`,
+    };
+  }, [
+    effectiveSelectedYear,
+    rawMonthIndices.length,
+    visibleMonthIndices,
+    effectiveOperationStartMonth,
+  ]);
+
   const collectionReport = useMemo(() => {
     const effectiveAsOfDate =
-      selectedYear < currentYear
-        ? `${selectedYear}-12-31`
-        : selectedYear === currentYear
+      effectiveSelectedYear < currentYear
+        ? `${effectiveSelectedYear}-12-31`
+        : effectiveSelectedYear === currentYear
           ? todayISO
-          : `${selectedYear}-01-01`;
+          : `${effectiveSelectedYear}-01-01`;
 
     interface UnitAccumulator {
       unitKey: string;
@@ -332,6 +433,8 @@ export function ReportsTab({
       tenantBedsByMonth: Array<Map<string, number>>;
       expectedByMonth: number[];
       actualByMonth: number[];
+      optimalByMonth: number[];
+      availableBedsByMonth: number[];
       isArchived: boolean;
       isConsolidatedLegacy: boolean;
     }
@@ -346,6 +449,26 @@ export function ReportsTab({
       unitNo: string
     ) =>
       `${location}::${sanitizeIdSegment(block) || 'X'}::${sanitizeIdSegment(unitNo) || '00'}`;
+
+    const applyRoomCapacityToAccumulator = (
+      acc: UnitAccumulator,
+      room: Pick<Room, 'monthlyRate' | 'availableFrom' | 'createdAt'>,
+      countBed = true
+    ) => {
+      const commMonth = getRoomCommissionMonth(
+        room,
+        effectiveOperationStartMonth
+      );
+      for (let mIdx = 0; mIdx < 12; mIdx += 1) {
+        const ym = `${effectiveSelectedYear}-${String(mIdx + 1).padStart(2, '0')}`;
+        if (ym >= effectiveOperationStartMonth && ym >= commMonth) {
+          acc.optimalByMonth[mIdx] += room.monthlyRate || 0;
+          if (countBed) {
+            acc.availableBedsByMonth[mIdx] += 1;
+          }
+        }
+      }
+    };
 
     const ensureJatiPastAccumulator = (): UnitAccumulator => {
       let existing = unitsByKey.get(JATI_PAST_UNIT_KEY);
@@ -366,6 +489,8 @@ export function ReportsTab({
           tenantBedsByMonth: Array.from({ length: 12 }, () => new Map<string, number>()),
           expectedByMonth: Array.from({ length: 12 }, () => 0),
           actualByMonth: Array.from({ length: 12 }, () => 0),
+          optimalByMonth: Array.from({ length: 12 }, () => 0),
+          availableBedsByMonth: Array.from({ length: 12 }, () => 0),
           isArchived: true,
           isConsolidatedLegacy: true,
         };
@@ -384,6 +509,7 @@ export function ReportsTab({
         legacyAcc.optimalMonthlyRent = roundMoney(
           legacyAcc.optimalMonthlyRent + (r.monthlyRate || 0)
         );
+        applyRoomCapacityToAccumulator(legacyAcc, r, true);
         if (typeof r.monthlyRate === 'number' && r.monthlyRate >= 0) {
           legacyAcc.observedRates.add(roundMoney(r.monthlyRate));
         }
@@ -422,7 +548,7 @@ export function ReportsTab({
         sortedBeds.map((b) => roundMoney(b.monthlyRate || 0))
       );
 
-      unitsByKey.set(uKey, {
+      const unitAcc: UnitAccumulator = {
         unitKey: uKey,
         unitCode,
         location: sample.location,
@@ -438,9 +564,16 @@ export function ReportsTab({
         tenantBedsByMonth: Array.from({ length: 12 }, () => new Map<string, number>()),
         expectedByMonth: Array.from({ length: 12 }, () => 0),
         actualByMonth: Array.from({ length: 12 }, () => 0),
+        optimalByMonth: Array.from({ length: 12 }, () => 0),
+        availableBedsByMonth: Array.from({ length: 12 }, () => 0),
         isArchived: false,
         isConsolidatedLegacy: false,
-      });
+      };
+      for (const bed of sortedBeds) {
+        applyRoomCapacityToAccumulator(unitAcc, bed, true);
+      }
+
+      unitsByKey.set(uKey, unitAcc);
 
       unitCodeToUnitKey.set(defaultUnitCode, uKey);
       unitCodeToUnitKey.set(unitCode.toUpperCase(), uKey);
@@ -480,7 +613,7 @@ export function ReportsTab({
         const newKey = makeUnitKey(parsed.location, parsed.block, parsed.unitNo);
         if (!unitsByKey.has(newKey)) {
           const rate = roundMoney(fallbackRate || 0);
-          unitsByKey.set(newKey, {
+          const acc: UnitAccumulator = {
             unitKey: newKey,
             unitCode: parsed.unitCode,
             location: parsed.location,
@@ -496,9 +629,13 @@ export function ReportsTab({
             tenantBedsByMonth: Array.from({ length: 12 }, () => new Map<string, number>()),
             expectedByMonth: Array.from({ length: 12 }, () => 0),
             actualByMonth: Array.from({ length: 12 }, () => 0),
+            optimalByMonth: Array.from({ length: 12 }, () => 0),
+            availableBedsByMonth: Array.from({ length: 12 }, () => 0),
             isArchived: true,
             isConsolidatedLegacy: false,
-          });
+          };
+          applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
+          unitsByKey.set(newKey, acc);
           unitCodeToUnitKey.set(parsed.unitCode, newKey);
         }
         roomIdToUnitKey.set(roomId, newKey);
@@ -509,7 +646,7 @@ export function ReportsTab({
         const newKey = `${fallbackLocation}::ARCHIVED::${roomId}`;
         if (!unitsByKey.has(newKey)) {
           const rate = roundMoney(fallbackRate || 0);
-          unitsByKey.set(newKey, {
+          const acc: UnitAccumulator = {
             unitKey: newKey,
             unitCode: roomId,
             location: fallbackLocation,
@@ -525,9 +662,13 @@ export function ReportsTab({
             tenantBedsByMonth: Array.from({ length: 12 }, () => new Map<string, number>()),
             expectedByMonth: Array.from({ length: 12 }, () => 0),
             actualByMonth: Array.from({ length: 12 }, () => 0),
+            optimalByMonth: Array.from({ length: 12 }, () => 0),
+            availableBedsByMonth: Array.from({ length: 12 }, () => 0),
             isArchived: true,
             isConsolidatedLegacy: false,
-          });
+          };
+          applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
+          unitsByKey.set(newKey, acc);
         }
         roomIdToUnitKey.set(roomId, newKey);
         return newKey;
@@ -536,11 +677,11 @@ export function ReportsTab({
       return null;
     };
 
-    const yearPrefix = `${selectedYear}-`;
+    const yearPrefix = `${effectiveSelectedYear}-`;
     const studentMonthUnitMap = new Map<string, string>();
     const studentById = new Map(students.map((s) => [s.studentId, s]));
 
-    // 1. Allocate expected rent and tenant counts from stayHistory segments
+    // 1. Allocate expected rent and tenant counts from stayHistory segments (clamped >= operation start)
     for (const student of students) {
       const billing = calculateResidentBilling(
         student,
@@ -553,7 +694,7 @@ export function ReportsTab({
         if (!DATE_REGEX.test(seg.startDate) || seg.startDate > effectiveAsOfDate) {
           continue;
         }
-        if (selectedYear > currentYear) {
+        if (effectiveSelectedYear > currentYear) {
           continue;
         }
 
@@ -577,6 +718,7 @@ export function ReportsTab({
 
         for (const ym of sb.billedMonths) {
           if (!ym.startsWith(yearPrefix)) continue;
+          if (ym < effectiveOperationStartMonth) continue;
           const mIdx = Number.parseInt(ym.slice(5, 7), 10) - 1;
           if (mIdx < 0 || mIdx > 11) continue;
 
@@ -597,7 +739,7 @@ export function ReportsTab({
       }
     }
 
-    // 2. Allocate actual Monthly Rent payments and Rent Refunds (+ Leniency Waivers) in selectedYear
+    // 2. Allocate actual Monthly Rent payments and Rent Refunds (+ Leniency Waivers) in effectiveSelectedYear (>= operation start)
     let unallocatedActualTotal = 0;
     for (const p of payments) {
       const isRentPayment =
@@ -605,7 +747,11 @@ export function ReportsTab({
       const isRentRefund =
         isSettledPaymentStatus(p.status) && p.paymentType === 'Rent Refund';
 
-      if ((!isRentPayment && !isRentRefund) || !p.billingMonth?.startsWith(yearPrefix)) {
+      if (
+        (!isRentPayment && !isRentRefund) ||
+        !p.billingMonth?.startsWith(yearPrefix) ||
+        p.billingMonth < effectiveOperationStartMonth
+      ) {
         continue;
       }
       const mIdx = Number.parseInt(p.billingMonth.slice(5, 7), 10) - 1;
@@ -655,7 +801,12 @@ export function ReportsTab({
           ),
           expected: Math.max(0, roundMoney(acc.expectedByMonth[idx])),
           actual: Math.max(0, roundMoney(acc.actualByMonth[idx])),
+          optimal: Math.max(0, roundMoney(acc.optimalByMonth[idx])),
+          availableBeds: Math.max(0, acc.availableBedsByMonth[idx]),
         }));
+        const periodOptimalPotential = roundMoney(
+          visibleMonthIndices.reduce((sum, idx) => sum + months[idx].optimal, 0)
+        );
         const periodExpected = roundMoney(
           visibleMonthIndices.reduce((sum, idx) => sum + months[idx].expected, 0)
         );
@@ -690,6 +841,7 @@ export function ReportsTab({
           standardMonthlyRate: resolvedStandardRate,
           optimalMonthlyRent: acc.optimalMonthlyRent,
           months,
+          periodOptimalPotential,
           periodExpected,
           periodActual,
           periodOutstanding: roundMoney(periodExpected - periodActual),
@@ -747,11 +899,12 @@ export function ReportsTab({
     rooms,
     students,
     payments,
-    selectedYear,
+    effectiveSelectedYear,
     currentYear,
     todayISO,
     collectionLocation,
     visibleMonthIndices,
+    effectiveOperationStartMonth,
   ]);
 
   // Sub-View 2: Student Outstanding Defaulters
@@ -1245,17 +1398,12 @@ export function ReportsTab({
 
   const handleExportCollectionExcel = () => {
     const wb = XLSX.utils.book_new();
-    const monthRangeLabel =
-      monthRange === 'FULL'
-        ? 'JAN–DEC'
-        : monthRange === 'H1'
-          ? 'JAN–JUN'
-          : 'JUL–DEC';
 
     // Sheet 1: Grand Totals Summary
     const summaryRows: Array<Record<string, string | number>> = [
       {
-        Section: `GLOBAL INSTITUTE OF STUDIES (GIS) NILAI — ${selectedYear} (${monthRangeLabel})`,
+        Section: `GLOBAL INSTITUTE OF STUDIES (GIS) NILAI — ${effectiveSelectedYear} (${operatingPeriodInfo.shortRangeLabel})`,
+        'Active Operating Months': visibleMonthIndices.length,
         'Total Beds (Optimal)': '',
         'Optimal Monthly Baseline (RM)': '',
         'Total Optimal Potential (RM)': '',
@@ -1263,6 +1411,19 @@ export function ReportsTab({
         'Total Actual Collection (RM)': '',
         'Total Outstanding / Variance (RM)': '',
         'Collection Rate (%)': '',
+        'Avg. Occupancy (%)': '',
+      },
+      {
+        Section: operatingPeriodInfo.operatingPeriodText,
+        'Active Operating Months': visibleMonthIndices.length,
+        'Total Beds (Optimal)': '',
+        'Optimal Monthly Baseline (RM)': '',
+        'Total Optimal Potential (RM)': '',
+        'Total Expected Collection (RM)': '',
+        'Total Actual Collection (RM)': '',
+        'Total Outstanding / Variance (RM)': '',
+        'Collection Rate (%)': '',
+        'Avg. Occupancy (%)': '',
       },
     ];
 
@@ -1277,6 +1438,7 @@ export function ReportsTab({
           : 0;
       summaryRows.push({
         Section: 'HOSTEL JATI (Apartment Desa Jati 2)',
+        'Active Operating Months': jt.activeMonthCount,
         'Total Beds (Optimal)': jt.totalBeds,
         'Optimal Monthly Baseline (RM)': jt.optimalMonthlyRent,
         'Total Optimal Potential (RM)': jt.optimalPeriodPotential,
@@ -1284,6 +1446,7 @@ export function ReportsTab({
         'Total Actual Collection (RM)': jt.totalActual,
         'Total Outstanding / Variance (RM)': jt.totalOutstanding,
         'Collection Rate (%)': jtRate,
+        'Avg. Occupancy (%)': jt.avgOccupancyPct,
       });
     }
     if (
@@ -1297,6 +1460,7 @@ export function ReportsTab({
           : 0;
       summaryRows.push({
         Section: 'HOSTEL NSQ (Nilai Square)',
+        'Active Operating Months': nt.activeMonthCount,
         'Total Beds (Optimal)': nt.totalBeds,
         'Optimal Monthly Baseline (RM)': nt.optimalMonthlyRent,
         'Total Optimal Potential (RM)': nt.optimalPeriodPotential,
@@ -1304,12 +1468,14 @@ export function ReportsTab({
         'Total Actual Collection (RM)': nt.totalActual,
         'Total Outstanding / Variance (RM)': nt.totalOutstanding,
         'Collection Rate (%)': ntRate,
+        'Avg. Occupancy (%)': nt.avgOccupancyPct,
       });
     }
 
     const gt = collectionReport.grandTotals;
     summaryRows.push({
       Section: 'GRAND TOTALS SUMMARY',
+      'Active Operating Months': gt.activeMonthCount,
       'Total Beds (Optimal)': gt.totalBeds,
       'Optimal Monthly Baseline (RM)': gt.optimalMonthlyRent,
       'Total Optimal Potential (RM)': gt.optimalPeriodPotential,
@@ -1317,17 +1483,20 @@ export function ReportsTab({
       'Total Actual Collection (RM)': gt.totalActual,
       'Total Outstanding / Variance (RM)': gt.totalOutstanding,
       'Collection Rate (%)': collectionReport.collectionRatePct,
+      'Avg. Occupancy (%)': gt.avgOccupancyPct,
     });
 
     const summaryWs = XLSX.utils.json_to_sheet(summaryRows);
     summaryWs['!cols'] = [
-      { wch: 44 },
+      { wch: 48 },
+      { wch: 22 },
       { wch: 20 },
       { wch: 26 },
       { wch: 26 },
       { wch: 28 },
       { wch: 26 },
       { wch: 28 },
+      { wch: 18 },
       { wch: 18 },
     ];
     XLSX.utils.book_append_sheet(wb, summaryWs, 'Grand Totals Summary');
@@ -1348,6 +1517,7 @@ export function ReportsTab({
         headers.push(`${lbl} Tenants`, `${lbl} Expected (RM)`, `${lbl} Actual (RM)`);
       }
       headers.push(
+        'Optimal Potential (RM)',
         'Total Expected (RM)',
         'Total Actual (RM)',
         'Unit Outstanding (RM)'
@@ -1369,7 +1539,12 @@ export function ReportsTab({
             r.months[mIdx].actual
           );
         }
-        line.push(r.periodExpected, r.periodActual, r.periodOutstanding);
+        line.push(
+          r.periodOptimalPotential,
+          r.periodExpected,
+          r.periodActual,
+          r.periodOutstanding
+        );
         aoa.push(line);
       }
 
@@ -1388,6 +1563,7 @@ export function ReportsTab({
         );
       }
       footerLine.push(
+        totals.optimalPeriodPotential,
         totals.totalExpected,
         totals.totalActual,
         totals.totalOutstanding
@@ -1405,6 +1581,7 @@ export function ReportsTab({
           { wch: 15 },
           { wch: 15 },
         ]),
+        { wch: 22 },
         { wch: 18 },
         { wch: 18 },
         { wch: 20 },
@@ -1435,7 +1612,7 @@ export function ReportsTab({
           : 'nsq';
     XLSX.writeFile(
       wb,
-      `gis-hostel-collection-summary-${selectedYear}-${monthRange.toLowerCase()}-${locSlug}.xlsx`
+      `gis-hostel-collection-summary-${effectiveSelectedYear}-${monthRange.toLowerCase()}-${locSlug}.xlsx`
     );
   };
 
@@ -2199,17 +2376,16 @@ export function ReportsTab({
           <div className="text-right text-[10px] text-slate-700 font-mono tabular-nums shrink-0">
             <p className="font-semibold text-slate-900">
               {subView === 'collection'
-                ? `HOSTEL COLLECTION SUMMARY (${selectedYear} · ${
-                    monthRange === 'FULL'
-                      ? 'JAN–DEC'
-                      : monthRange === 'H1'
-                        ? 'H1 JAN–JUN'
-                        : 'H2 JUL–DEC'
-                  })`
+                ? `HOSTEL COLLECTION SUMMARY (${effectiveSelectedYear} · ${operatingPeriodInfo.shortRangeLabel})`
                 : subView === 'defaulters'
                   ? 'STUDENT OUTSTANDING DEFAULTERS REPORT'
                   : 'DEPOSIT & HOSTEL REGISTRATION FEE SUMMARY'}
             </p>
+            {subView === 'collection' && (
+              <p className="font-sans font-medium text-slate-700">
+                {operatingPeriodInfo.operatingPeriodText}
+              </p>
+            )}
             {subView === 'defaulters' && (
               <p className="font-sans font-medium text-slate-700">
                 Filter Scope: {defaulterFilterSummaryText}
@@ -2302,86 +2478,143 @@ export function ReportsTab({
 
         {/* Sub-View Controls */}
         {subView === 'collection' ? (
-          <div className="pt-3 border-t border-slate-100 flex flex-col xl:flex-row xl:items-end justify-between gap-3">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1 max-w-3xl">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Collection Year
-                </label>
-                <div className="relative">
-                  <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <div className="pt-3 border-t border-slate-100 space-y-3">
+            <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 flex-1 max-w-4xl">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Collection Year
+                  </label>
+                  <div className="relative">
+                    <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <select
+                      value={effectiveSelectedYear}
+                      onChange={(e) => setSelectedYear(Number(e.target.value))}
+                      className="w-full pl-8 pr-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                    >
+                      {availableYears.map((y) => (
+                        <option key={y} value={y}>
+                          {y}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Hostel Location
+                  </label>
                   <select
-                    value={selectedYear}
-                    onChange={(e) => setSelectedYear(Number(e.target.value))}
-                    className="w-full pl-8 pr-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                    value={collectionLocation}
+                    onChange={(e) =>
+                      setCollectionLocation(
+                        e.target.value as 'All' | HostelLocation
+                      )
+                    }
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                   >
-                    {availableYears.map((y) => (
-                      <option key={y} value={y}>
-                        {y}
+                    <option value="All">All Locations (Jati + NSQ)</option>
+                    {HOSTEL_LOCATIONS.map((loc) => (
+                      <option key={loc} value={loc}>
+                        {loc === 'Nilai Square' ? 'Nilai Square (NSQ)' : loc}
                       </option>
                     ))}
                   </select>
                 </div>
-              </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Hostel Location
-                </label>
-                <select
-                  value={collectionLocation}
-                  onChange={(e) =>
-                    setCollectionLocation(
-                      e.target.value as 'All' | HostelLocation
-                    )
-                  }
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
-                >
-                  <option value="All">All Locations (Jati + NSQ)</option>
-                  {HOSTEL_LOCATIONS.map((loc) => (
-                    <option key={loc} value={loc}>
-                      {loc === 'Nilai Square' ? 'Nilai Square (NSQ)' : loc}
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Month Range
+                  </label>
+                  <select
+                    value={monthRange}
+                    onChange={(e) =>
+                      setMonthRange(e.target.value as MonthRangeKey)
+                    }
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                  >
+                    <option value="FULL">
+                      {effectiveSelectedYear === operationStartYear &&
+                      effectiveOperationStartMonth.slice(5, 7) !== '01'
+                        ? `Full Operating Year (${operatingPeriodInfo.shortRangeLabel})`
+                        : 'Full Year (JAN–DEC)'}
                     </option>
-                  ))}
-                </select>
+                    <option value="H1">H1 (JAN–JUN)</option>
+                    <option value="H2">H2 (JUL–DEC)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label
+                      htmlFor="reports-op-start-month"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Operation Start Month
+                    </label>
+                    {operationStartMonth !== HOSTEL_OPERATION_START_MONTH && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOperationStartMonth(HOSTEL_OPERATION_START_MONTH)
+                        }
+                        className="text-[11px] font-medium text-blue-900 hover:underline cursor-pointer"
+                      >
+                        Reset ({HOSTEL_OPERATION_START_MONTH})
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="reports-op-start-month"
+                    type="month"
+                    value={operationStartMonth}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val) {
+                        setOperationStartMonth(val);
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                  />
+                </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Month Range
-                </label>
-                <select
-                  value={monthRange}
-                  onChange={(e) =>
-                    setMonthRange(e.target.value as MonthRangeKey)
-                  }
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleExportCollectionExcel}
+                  disabled={visibleMonthIndices.length === 0}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <option value="FULL">Full Year (JAN–DEC)</option>
-                  <option value="H1">H1 (JAN–JUN)</option>
-                  <option value="H2">H2 (JUL–DEC)</option>
-                </select>
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Export Excel (.xlsx)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print / Save PDF Report</span>
+                </button>
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <button
-                type="button"
-                onClick={handleExportCollectionExcel}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
-                <span>Export Excel (.xlsx)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Print / Save PDF Report</span>
-              </button>
-            </div>
+            {operatingPeriodInfo.excludedPreOperationCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-blue-50/70 border border-blue-200 text-xs text-blue-950">
+                <span className="font-medium">
+                  {operatingPeriodInfo.operatingPeriodText}
+                </span>
+                <span className="text-blue-800">
+                  {operatingPeriodInfo.excludedPreOperationCount} pre-operation month(s) before{' '}
+                  <span className="font-mono font-semibold">
+                    {effectiveOperationStartMonth}
+                  </span>{' '}
+                  excluded from Optimal Potential, Expected Rent, and Occupancy %.
+                </span>
+              </div>
+            )}
           </div>
         ) : subView === 'defaulters' ? (
           <div className="pt-3 border-t border-slate-100 flex flex-col xl:flex-row xl:items-end justify-between gap-3">
@@ -2585,71 +2818,79 @@ export function ReportsTab({
       {/* SUB-VIEW 1: ANNUAL HOSTEL COLLECTION SUMMARY MATRIX */}
       {subView === 'collection' && (
         <div className="space-y-6 print:space-y-4">
-          {(collectionLocation === 'All' ||
-            collectionLocation === 'Apartment Desa Jati 2') &&
-            renderCollectionSection(
-              'HOSTEL JATI COLLECTION SUMMARY',
-              'Apartment Desa Jati 2',
-              collectionReport.jatiRows,
-              collectionReport.jatiTotals
-            )}
-
-          {(collectionLocation === 'All' ||
-            collectionLocation === 'Nilai Square') &&
-            renderCollectionSection(
-              'HOSTEL NSQ COLLECTION SUMMARY',
-              'Nilai Square (NSQ)',
-              collectionReport.nsqRows,
-              collectionReport.nsqTotals
-            )}
-
-          {collectionReport.unallocatedActualTotal > 0 && (
-            <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-2.5 text-xs text-amber-900">
-              Note: {formatRM(collectionReport.unallocatedActualTotal)} in Monthly
-              Rent payments for {selectedYear} could not be linked to a specific
-              unit (e.g., paid before room placement).
+          {visibleMonthIndices.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
+              <Calendar className="w-7 h-7 text-slate-400 mx-auto" />
+              <p className="text-sm font-semibold text-slate-900">
+                No Active Operating Months in Selected Range
+              </p>
+              <p className="text-xs text-slate-500">
+                {operatingPeriodInfo.operatingPeriodText}. Select Full Operating Year or H2 to view active months.
+              </p>
             </div>
-          )}
+          ) : (
+            <>
+              {(collectionLocation === 'All' ||
+                collectionLocation === 'Apartment Desa Jati 2') &&
+                renderCollectionSection(
+                  'HOSTEL JATI COLLECTION SUMMARY',
+                  'Apartment Desa Jati 2',
+                  collectionReport.jatiRows,
+                  collectionReport.jatiTotals
+                )}
 
-          {/* GRAND TOTALS SUMMARY BOX */}
-          <section className="bg-white border border-slate-200 rounded-xl p-5 print:border-slate-400 print:rounded-none print:p-3 print:break-inside-avoid">
-            <div className="flex items-center justify-between gap-2 pb-3 mb-4 border-b border-slate-200 print:mb-2 print:pb-2">
-              <div>
-                <h3 className="font-display text-sm font-bold text-slate-900 uppercase tracking-wide">
-                  GRAND TOTALS SUMMARY · {selectedYear} (
-                  {monthRange === 'FULL'
-                    ? 'JAN–DEC'
-                    : monthRange === 'H1'
-                      ? 'JAN–JUN'
-                      : 'JUL–DEC'}
-                  )
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5 print:text-[10px]">
-                  Consolidated across{' '}
-                  {collectionLocation === 'All'
-                    ? 'Apartment Desa Jati 2 & Nilai Square'
-                    : collectionLocation}{' '}
-                  ({collectionReport.grandTotals.totalBeds} optimal bed capacity)
-                </p>
-              </div>
-              <span className="text-xs font-mono text-slate-500 tabular-nums print:text-[10px]">
-                Legend: T = Tenants · E = Expected · A = Actual Rent Collected
-              </span>
-            </div>
+              {(collectionLocation === 'All' ||
+                collectionLocation === 'Nilai Square') &&
+                renderCollectionSection(
+                  'HOSTEL NSQ COLLECTION SUMMARY',
+                  'Nilai Square (NSQ)',
+                  collectionReport.nsqRows,
+                  collectionReport.nsqTotals
+                )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 print:grid-cols-5 print:gap-2">
-              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/70 print:p-2">
-                <p className="text-xs font-medium text-slate-500">
-                  Total Optimal Potential
-                </p>
-                <p className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-1 print:text-sm">
-                  {formatRM(collectionReport.grandTotals.optimalPeriodPotential)}
-                </p>
-                <p className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 print:text-[9px]">
-                  {formatRM(collectionReport.grandTotals.optimalMonthlyRent)}/mo ×{' '}
-                  {visibleMonthIndices.length} mos
-                </p>
-              </div>
+              {collectionReport.unallocatedActualTotal > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-2.5 text-xs text-amber-900">
+                  Note: {formatRM(collectionReport.unallocatedActualTotal)} in Monthly
+                  Rent payments for {effectiveSelectedYear} could not be linked to a specific
+                  unit (e.g., paid before room placement).
+                </div>
+              )}
+
+              {/* GRAND TOTALS SUMMARY BOX */}
+              <section className="bg-white border border-slate-200 rounded-xl p-5 print:border-slate-400 print:rounded-none print:p-3 print:break-inside-avoid">
+                <div className="flex items-center justify-between gap-2 pb-3 mb-4 border-b border-slate-200 print:mb-2 print:pb-2 flex-wrap">
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-slate-900 uppercase tracking-wide">
+                      GRAND TOTALS SUMMARY · {effectiveSelectedYear} (
+                      {operatingPeriodInfo.shortRangeLabel})
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5 print:text-[10px]">
+                      {operatingPeriodInfo.operatingPeriodText} · Consolidated across{' '}
+                      {collectionLocation === 'All'
+                        ? 'Apartment Desa Jati 2 & Nilai Square'
+                        : collectionLocation}{' '}
+                      ({collectionReport.grandTotals.totalBeds} optimal bed capacity)
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono text-slate-500 tabular-nums print:text-[10px]">
+                    Legend: T = Tenants · E = Expected · A = Actual Rent Collected
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 print:grid-cols-5 print:gap-2">
+                  <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/70 print:p-2">
+                    <p className="text-xs font-medium text-slate-500">
+                      Total Optimal Potential
+                    </p>
+                    <p className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-1 print:text-sm">
+                      {formatRM(collectionReport.grandTotals.optimalPeriodPotential)}
+                    </p>
+                    <p className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 print:text-[9px]">
+                      {formatRM(collectionReport.grandTotals.optimalMonthlyRent)}/mo ×{' '}
+                      {visibleMonthIndices.length} mos · Occ:{' '}
+                      {collectionReport.grandTotals.avgOccupancyPct.toFixed(1)}%
+                    </p>
+                  </div>
 
               <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/70 print:p-2">
                 <p className="text-xs font-medium text-slate-500">
@@ -2706,6 +2947,8 @@ export function ReportsTab({
               </div>
             </div>
           </section>
+            </>
+          )}
         </div>
       )}
 

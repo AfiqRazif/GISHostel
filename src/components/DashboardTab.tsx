@@ -26,6 +26,7 @@ import {
   HOSTEL_LOCATIONS,
   HostelLocation,
   isCashPaymentType,
+  isRoomDecommissioned,
   Payment,
   resolveCheckOutReason,
   resolveOccupantType,
@@ -118,12 +119,14 @@ export function DashboardTab({
   }, [scopedStudents, payments]);
 
   const metrics = useMemo(() => {
+    const activeRooms = scopedRooms.filter((r) => !isRoomDecommissioned(r));
+    const blockedOffBeds = scopedRooms.length - activeRooms.length;
     const unitCaps = Array.from(
-      computeUnitCapacities(scopedRooms, scopedStudents).values()
+      computeUnitCapacities(activeRooms, scopedStudents).values()
     );
-    const totalBeds = scopedRooms.length;
-    const activeOccupiedBeds = scopedRooms.filter((r) => r.status === 'Occupied').length;
-    const blockedBeds = scopedRooms.filter((r) => r.status === 'Reserved / Blocked').length;
+    const totalBeds = activeRooms.length;
+    const activeOccupiedBeds = activeRooms.filter((r) => r.status === 'Occupied').length;
+    const blockedBeds = activeRooms.filter((r) => r.status === 'Reserved / Blocked').length;
     const vacantBeds = unitCaps.reduce((sum, u) => sum + u.availableBeds, 0);
     const maintenanceBeds = unitCaps.reduce((sum, u) => sum + u.maintenanceBeds, 0);
     const occupiedBedsFromUnits = unitCaps.reduce((sum, u) => sum + u.occupiedBeds, 0);
@@ -224,6 +227,7 @@ export function DashboardTab({
       blockedBeds,
       vacantBeds,
       maintenanceBeds,
+      blockedOffBeds,
       effectiveOccupancyPct,
       activeCount: activeResidents.length,
       unassignedActiveStudents,
@@ -266,13 +270,15 @@ export function DashboardTab({
   const locationBreakdown = useMemo(() => {
     return HOSTEL_LOCATIONS.map((loc) => {
       const locRooms = rooms.filter((r) => r.location === loc);
+      const activeLocRooms = locRooms.filter((r) => !isRoomDecommissioned(r));
+      const blockedOffCount = locRooms.length - activeLocRooms.length;
       const locStudents = students.filter((s) => s.hostelLocation === loc);
       const unitCaps = Array.from(
-        computeUnitCapacities(locRooms, locStudents).values()
+        computeUnitCapacities(activeLocRooms, locStudents).values()
       );
-      const total = locRooms.length;
-      const primaryOccupied = locRooms.filter((r) => r.status === 'Occupied').length;
-      const blocked = locRooms.filter((r) => r.status === 'Reserved / Blocked').length;
+      const total = activeLocRooms.length;
+      const primaryOccupied = activeLocRooms.filter((r) => r.status === 'Occupied').length;
+      const blocked = activeLocRooms.filter((r) => r.status === 'Reserved / Blocked').length;
       const occupiedFromUnits = unitCaps.reduce((sum, u) => sum + u.occupiedBeds, 0);
       const occupied = Math.min(
         total,
@@ -288,7 +294,7 @@ export function DashboardTab({
           (sum, s) => sum + calculateResidentBilling(s, payments).effectiveMonthlyFee,
           0
         );
-      const potentialRevenue = locRooms
+      const potentialRevenue = activeLocRooms
         .filter((r) => r.status !== 'Maintenance')
         .reduce((sum, r) => sum + r.monthlyRate, 0);
 
@@ -300,6 +306,7 @@ export function DashboardTab({
         blocked,
         vacant,
         maintenance,
+        blockedOffCount,
         occupancyPct,
         activeEffectiveRevenue,
         potentialRevenue,
@@ -325,7 +332,7 @@ export function DashboardTab({
         entity: 'Room' as const,
         recordId: r.roomId,
         summary: `${r.location} · ${formatRM(r.monthlyRate)}/mo`,
-        status: r.status,
+        status: isRoomDecommissioned(r) ? 'Blocked Off' : r.status,
         updatedBy: r.updatedBy,
         updatedAtMs: r.updatedAt?.toMillis?.() ?? 0,
         updatedAtLabel: formatTimestamp(r.updatedAt),
@@ -627,9 +634,17 @@ export function DashboardTab({
               : ''}{' '}
             · <strong className="text-emerald-700">{metrics.vacantBeds} Vacant</strong>
           </p>
-          {metrics.maintenanceBeds > 0 && (
-            <p className="text-xs text-amber-700 mt-0.5 tabular-nums">
-              {metrics.maintenanceBeds} Maintenance
+          {(metrics.maintenanceBeds > 0 || metrics.blockedOffBeds > 0) && (
+            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+              {metrics.maintenanceBeds > 0 && (
+                <span className="text-amber-700">
+                  {metrics.maintenanceBeds} Maintenance
+                </span>
+              )}
+              {metrics.maintenanceBeds > 0 && metrics.blockedOffBeds > 0 && ' · '}
+              {metrics.blockedOffBeds > 0 && (
+                <span>{metrics.blockedOffBeds} Blocked Off (Excluded)</span>
+              )}
             </p>
           )}
           {(metrics.unassignedActiveStudents.length > 0 ||
@@ -995,7 +1010,8 @@ export function DashboardTab({
                       </span>
                     </p>
                     <p className="text-xs text-slate-500 tabular-nums">
-                      {item.occupancyPct}% effective ({item.total} beds)
+                      {item.occupancyPct}% effective ({item.total} active beds
+                      {item.blockedOffCount > 0 ? ` · ${item.blockedOffCount} blocked off` : ''})
                     </p>
                   </div>
                 </div>

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Ban,
   Building2,
   FileSpreadsheet,
   History,
@@ -7,6 +8,7 @@ import {
   LayoutGrid,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   Table2,
   Trash2,
@@ -19,10 +21,12 @@ import {
   formatRM,
   formatTimestamp,
   generateBulkBedSlots,
+  getLocationPrefix,
   getNormalizedStayHistory,
   getTodayISO,
   HOSTEL_LOCATIONS,
   HostelLocation,
+  isRoomDecommissioned,
   normalizeAssignableOccupancyMode,
   OCCUPANCY_MODES,
   OccupancyMode,
@@ -50,6 +54,7 @@ import {
   getUnitAvailabilityForRoom,
   getUnitKey,
   registerStudent,
+  toggleUnitBlockOff,
   updateRoomDetails,
 } from '../lib/hostelService';
 import { BulkImportModal } from './BulkImportModal';
@@ -84,6 +89,18 @@ export function RoomInventoryTab({
   const [deletingRoom, setDeletingRoom] = useState<Room | null>(null);
   const [historyRoom, setHistoryRoom] = useState<Room | null>(null);
   const [assigningRoom, setAssigningRoom] = useState<Room | null>(null);
+  const [unitBlockModal, setUnitBlockModal] = useState<{
+    location: HostelLocation;
+    block: string;
+    unitNo: string;
+    unitPrefix: string;
+    bedCount: number;
+    action: 'block' | 'reopen';
+    currentReason: string | null;
+  } | null>(null);
+  const [unitBlockReason, setUnitBlockReason] = useState(
+    'Legacy / Decommissioned Unit'
+  );
 
   // Assign Resident to Vacant Bed modal state
   const [assignMode, setAssignMode] = useState<'existing' | 'new'>('existing');
@@ -189,6 +206,9 @@ export function RoomInventoryTab({
       });
     }
     return list.sort((a, b) => {
+      if (a.summary.isUnitBlockedOff !== b.summary.isUnitBlockedOff) {
+        return a.summary.isUnitBlockedOff ? 1 : -1;
+      }
       const locCmp = a.summary.location.localeCompare(b.summary.location);
       if (locCmp !== 0) return locCmp;
       const blkCmp = a.summary.block.localeCompare(b.summary.block, undefined, { numeric: true });
@@ -198,10 +218,19 @@ export function RoomInventoryTab({
   }, [filteredRooms, unitCapacityMap]);
 
   const summary = useMemo(() => {
-    const vacant = filteredRooms.filter((r) => r.status === 'Vacant').length;
-    const occupied = filteredRooms.filter((r) => r.status === 'Occupied').length;
-    const reserved = filteredRooms.filter((r) => r.status === 'Reserved / Blocked').length;
-    const maintenance = filteredRooms.filter((r) => r.status === 'Maintenance').length;
+    const vacant = filteredRooms.filter(
+      (r) => r.status === 'Vacant' && !isRoomDecommissioned(r)
+    ).length;
+    const occupied = filteredRooms.filter(
+      (r) => r.status === 'Occupied' && !isRoomDecommissioned(r)
+    ).length;
+    const reserved = filteredRooms.filter(
+      (r) => r.status === 'Reserved / Blocked' && !isRoomDecommissioned(r)
+    ).length;
+    const maintenance = filteredRooms.filter(
+      (r) => r.status === 'Maintenance' && !isRoomDecommissioned(r)
+    ).length;
+    const blockedOff = filteredRooms.filter((r) => isRoomDecommissioned(r)).length;
     return {
       total: filteredRooms.length,
       units: filteredUnitGroups.length,
@@ -209,6 +238,7 @@ export function RoomInventoryTab({
       occupied,
       reserved,
       maintenance,
+      blockedOff,
     };
   }, [filteredRooms, filteredUnitGroups]);
 
@@ -237,7 +267,8 @@ export function RoomInventoryTab({
           r.location === assigningRoom.location &&
           r.block === assigningRoom.block &&
           r.unitNo === assigningRoom.unitNo &&
-          r.status === 'Vacant'
+          r.status === 'Vacant' &&
+          !isRoomDecommissioned(r)
       )
       .sort((a, b) => a.bedSlot.localeCompare(b.bedSlot, undefined, { numeric: true }));
 
@@ -596,6 +627,58 @@ export function RoomInventoryTab({
     }
   };
 
+  const handleOpenUnitBlockModal = (
+    unit: ReturnType<typeof computeUnitCapacities> extends Map<string, infer V> ? V : never,
+    action: 'block' | 'reopen'
+  ) => {
+    setFormError(null);
+    const unitPrefix = `${getLocationPrefix(unit.location)}-${unit.block}-${unit.unitNo}`;
+    setUnitBlockReason(
+      action === 'block'
+        ? unit.blockedReason || 'Legacy / Decommissioned Unit'
+        : ''
+    );
+    setUnitBlockModal({
+      location: unit.location,
+      block: unit.block,
+      unitNo: unit.unitNo,
+      unitPrefix,
+      bedCount: unit.configuredTotalBeds,
+      action,
+      currentReason: unit.blockedReason,
+    });
+  };
+
+  const handleConfirmUnitBlockToggle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!unitBlockModal) return;
+    setSubmitting(true);
+    setFormError(null);
+    try {
+      const res = await toggleUnitBlockOff(
+        unitBlockModal.location,
+        unitBlockModal.unitPrefix,
+        unitBlockModal.action === 'block',
+        unitBlockReason,
+        staffEmail
+      );
+      setFeedbackBanner(
+        res.blocked
+          ? `Blocked off ${res.updatedCount} bed(s) in unit ${res.unitPrefix} (${res.reason}). Excluded from active capacity and room assignment dropdowns.`
+          : `Re-opened ${res.updatedCount} bed(s) in unit ${res.unitPrefix} as Vacant.`
+      );
+      setUnitBlockModal(null);
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to update unit block-off status.'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {feedbackBanner && (
@@ -736,6 +819,14 @@ export function RoomInventoryTab({
         <span>
           <strong className="text-amber-700">{summary.maintenance}</strong> Maintenance
         </span>
+        {summary.blockedOff > 0 && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span>
+              <strong className="text-slate-600">{summary.blockedOff}</strong> Blocked Off
+            </span>
+          </>
+        )}
       </div>
 
       {/* Inventory Display */}
@@ -757,43 +848,107 @@ export function RoomInventoryTab({
           {filteredUnitGroups.map(({ summary: unit, matchingRooms }) => (
             <div
               key={unit.unitKey}
-              className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
+              className={`rounded-xl overflow-hidden flex flex-col border ${
+                unit.isUnitBlockedOff
+                  ? 'bg-slate-50/70 border-slate-300'
+                  : 'bg-white border-slate-200'
+              }`}
             >
               {/* Unit Card Header */}
-              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-blue-900/10 text-blue-900 flex items-center justify-center shrink-0">
+              <div
+                className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2 ${
+                  unit.isUnitBlockedOff
+                    ? 'bg-slate-100/90 border-slate-300'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      unit.isUnitBlockedOff
+                        ? 'bg-slate-200 text-slate-600'
+                        : 'bg-blue-900/10 text-blue-900'
+                    }`}
+                  >
                     <Building2 className="w-4 h-4" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-sm font-semibold text-slate-900">
+                      <h3
+                        className={`text-sm font-semibold ${
+                          unit.isUnitBlockedOff ? 'text-slate-700' : 'text-slate-900'
+                        }`}
+                      >
                         Blk {unit.block} · Unit {unit.unitNo}
                       </h3>
                       <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-600">
                         {unit.location}
                       </span>
+                      {unit.isUnitBlockedOff && <StatusBadge status="Blocked Off" />}
                     </div>
-                    <p className="text-xs text-slate-500 tabular-nums mt-0.5">
-                      {formatRM(unit.standardMonthlyRate)} / bed ·{' '}
-                      <span className="font-semibold text-slate-800">
-                        {unit.occupiedBeds} / {unit.totalBeds} Beds Occupied
-                      </span>
-                      {' · '}
-                      <span className="font-semibold text-emerald-700">
-                        {unit.availableBeds} Available
-                      </span>
-                      {unit.maintenanceBeds > 0 && (
-                        <>
-                          {' · '}
-                          <span className="font-semibold text-amber-700">
-                            {unit.maintenanceBeds} Maint.
-                          </span>
-                        </>
-                      )}
-                    </p>
+                    {unit.isUnitBlockedOff ? (
+                      <p className="text-xs text-slate-500 tabular-nums mt-0.5">
+                        {unit.configuredTotalBeds}{' '}
+                        {unit.configuredTotalBeds === 1 ? 'bed' : 'beds'} decommissioned ·
+                        Excluded from active capacity
+                        {unit.blockedReason ? ` · ${unit.blockedReason}` : ''}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-slate-500 tabular-nums mt-0.5">
+                        {formatRM(unit.standardMonthlyRate)} / bed ·{' '}
+                        <span className="font-semibold text-slate-800">
+                          {unit.occupiedBeds} / {unit.totalBeds} Beds Occupied
+                        </span>
+                        {' · '}
+                        <span className="font-semibold text-emerald-700">
+                          {unit.availableBeds} Available
+                        </span>
+                        {unit.maintenanceBeds > 0 && (
+                          <>
+                            {' · '}
+                            <span className="font-semibold text-amber-700">
+                              {unit.maintenanceBeds} Maint.
+                            </span>
+                          </>
+                        )}
+                        {unit.blockedOffBeds > 0 && (
+                          <>
+                            {' · '}
+                            <span className="font-semibold text-slate-600">
+                              {unit.blockedOffBeds} Blocked Off
+                            </span>
+                          </>
+                        )}
+                      </p>
+                    )}
                   </div>
                 </div>
+
+                {!isViewer && (
+                  <div className="shrink-0">
+                    {unit.isUnitBlockedOff ? (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenUnitBlockModal(unit, 'reopen')}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                        title="Re-open all decommissioned beds in this unit as Vacant"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 text-emerald-700" />
+                        <span>Re-Open Unit</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenUnitBlockModal(unit, 'block')}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 hover:text-slate-900 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                        title="Block off / decommission this entire unit from available capacity"
+                      >
+                        <Ban className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Block Off Unit</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Active Unit Occupants Strip */}
@@ -850,20 +1005,31 @@ export function RoomInventoryTab({
                         true
                       )
                     : 1;
+                  const isDecommissioned = isRoomDecommissioned(room);
                   return (
                     <div
                       key={room.roomId}
-                      className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 hover:bg-slate-50/70"
+                      className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                        isDecommissioned
+                          ? 'bg-slate-50/70 hover:bg-slate-100/70'
+                          : 'hover:bg-slate-50/70'
+                      }`}
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-mono text-xs font-semibold text-slate-900">
+                          <span
+                            className={`font-mono text-xs font-semibold ${
+                              isDecommissioned ? 'text-slate-600' : 'text-slate-900'
+                            }`}
+                          >
                             {room.roomId}
                           </span>
                           <span className="text-xs text-slate-500">
                             ({room.bedSlot})
                           </span>
-                          <StatusBadge status={room.status} />
+                          <StatusBadge
+                            status={isDecommissioned ? 'Blocked Off' : room.status}
+                          />
                           <span className="font-mono text-xs text-slate-600 tabular-nums">
                             {formatRM(room.monthlyRate)}
                           </span>
@@ -892,6 +1058,13 @@ export function RoomInventoryTab({
                               </span>
                             )}
                           </div>
+                        ) : isDecommissioned ? (
+                          <p className="text-xs text-slate-500 mt-1">
+                            Blocked Off:{' '}
+                            {room.blockedReason ||
+                              room.statusNote ||
+                              'Legacy / Decommissioned Unit'}
+                          </p>
                         ) : room.status === 'Reserved / Blocked' || room.statusNote ? (
                           <p className="text-xs text-indigo-900 mt-1">
                             {room.statusNote || 'Exclusive / Multi-Bed Blocked'}
@@ -903,17 +1076,19 @@ export function RoomInventoryTab({
                       </div>
 
                       <div className="inline-flex items-center gap-1 shrink-0">
-                        {!isViewer && room.status === 'Vacant' && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenAssignModal(room)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-md cursor-pointer"
-                            title="Assign resident to this bed"
-                          >
-                            <UserPlus className="w-3 h-3" />
-                            <span>Assign Resident</span>
-                          </button>
-                        )}
+                        {!isViewer &&
+                          room.status === 'Vacant' &&
+                          !isDecommissioned && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAssignModal(room)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-md cursor-pointer"
+                              title="Assign resident to this bed"
+                            >
+                              <UserPlus className="w-3 h-3" />
+                              <span>Assign Resident</span>
+                            </button>
+                          )}
                         <button
                           type="button"
                           onClick={() => setHistoryRoom(room)}
@@ -994,9 +1169,21 @@ export function RoomInventoryTab({
                       true
                     )
                   : 1;
+                const isDecommissioned = isRoomDecommissioned(room);
                 return (
-                <tr key={room.roomId} className="group hover:bg-slate-50">
-                  <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap sticky left-0 z-10 bg-white group-hover:bg-slate-50 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.08)] border-r border-slate-100">
+                <tr
+                  key={room.roomId}
+                  className={`group ${
+                    isDecommissioned ? 'bg-slate-50/70 hover:bg-slate-100/70' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <td
+                    className={`py-3 px-4 font-mono text-xs font-semibold whitespace-nowrap sticky left-0 z-10 shadow-[4px_0_8px_-4px_rgba(15,23,42,0.08)] border-r border-slate-100 ${
+                      isDecommissioned
+                        ? 'bg-slate-50 text-slate-600 group-hover:bg-slate-100'
+                        : 'bg-white text-slate-900 group-hover:bg-slate-50'
+                    }`}
+                  >
                     {room.roomId}
                   </td>
                   <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
@@ -1009,7 +1196,7 @@ export function RoomInventoryTab({
                     {formatRM(room.monthlyRate)}
                   </td>
                   <td className="py-3 px-4 whitespace-nowrap">
-                    <StatusBadge status={room.status} />
+                    <StatusBadge status={isDecommissioned ? 'Blocked Off' : room.status} />
                   </td>
                   <td className="py-3 px-4">
                     {room.currentStudentName ? (
@@ -1038,6 +1225,13 @@ export function RoomInventoryTab({
                           {room.currentStudentId}
                         </p>
                       </div>
+                    ) : isDecommissioned ? (
+                      <p className="text-xs text-slate-500">
+                        Blocked Off:{' '}
+                        {room.blockedReason ||
+                          room.statusNote ||
+                          'Legacy / Decommissioned Unit'}
+                      </p>
                     ) : room.status === 'Reserved / Blocked' || room.statusNote ? (
                       <div>
                         <p className="text-xs font-medium text-indigo-900 whitespace-nowrap">
@@ -1063,17 +1257,19 @@ export function RoomInventoryTab({
                   </td>
                   <td className="py-3 px-4 text-right whitespace-nowrap sticky right-0 z-10 bg-white group-hover:bg-slate-50 shadow-[-4px_0_8px_-4px_rgba(15,23,42,0.08)] border-l border-slate-100">
                     <div className="inline-flex items-center gap-1.5">
-                      {!isViewer && room.status === 'Vacant' && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenAssignModal(room)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-md cursor-pointer"
-                          title="Assign an unassigned resident or register a new resident into this bed"
-                        >
-                          <UserPlus className="w-3 h-3" />
-                          <span>Assign Resident</span>
-                        </button>
-                      )}
+                      {!isViewer &&
+                        room.status === 'Vacant' &&
+                        !isDecommissioned && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenAssignModal(room)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-md cursor-pointer"
+                            title="Assign an unassigned resident or register a new resident into this bed"
+                          >
+                            <UserPlus className="w-3 h-3" />
+                            <span>Assign Resident</span>
+                          </button>
+                        )}
                       <button
                         type="button"
                         onClick={() => setHistoryRoom(room)}
@@ -1648,6 +1844,7 @@ export function RoomInventoryTab({
                       disabled={
                         editingRoom.status === 'Occupied' ||
                         editingRoom.status === 'Reserved / Blocked' ||
+                        isRoomDecommissioned(editingRoom) ||
                         Boolean(editingRoom.currentStudentId)
                       }
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900 disabled:bg-slate-100 disabled:text-slate-600"
@@ -1660,6 +1857,9 @@ export function RoomInventoryTab({
                         Reserved / Blocked
                       </option>
                       <option value="Maintenance">Maintenance</option>
+                      <option value="Blocked" disabled>
+                        Blocked (Decommissioned Unit)
+                      </option>
                     </select>
                   </div>
                 </div>
@@ -1682,6 +1882,17 @@ export function RoomInventoryTab({
                     This bed is blocked for Whole Unit Exclusive occupancy and cannot
                     be manually switched until that resident checks out or changes to
                     Single Bed.
+                  </div>
+                )}
+
+                {isRoomDecommissioned(editingRoom) && (
+                  <div className="p-3 rounded-lg bg-slate-100 border border-slate-300 text-xs text-slate-700">
+                    <strong>Blocked Off / Decommissioned</strong>
+                    {editingRoom.blockedReason
+                      ? ` (${editingRoom.blockedReason})`
+                      : ''}
+                    . Use <strong>Re-Open Unit</strong> on the unit card header to restore
+                    this unit to Vacant capacity.
                   </div>
                 )}
               </div>
@@ -2470,6 +2681,131 @@ export function RoomInventoryTab({
                         : 'Register & Occupy Bed'}
                   </button>
                 )}
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Block Off / Re-Open Unit Modal */}
+      {unitBlockModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4">
+          <div className="w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-xl border border-slate-200">
+            <div className="shrink-0 px-4 sm:px-6 py-4 border-b border-slate-100 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-slate-900">
+                  {unitBlockModal.action === 'block'
+                    ? `Block Off Unit · Blk ${unitBlockModal.block} Unit ${unitBlockModal.unitNo}`
+                    : `Re-Open Unit · Blk ${unitBlockModal.block} Unit ${unitBlockModal.unitNo}`}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {unitBlockModal.location} ({unitBlockModal.unitPrefix}) ·{' '}
+                  {unitBlockModal.bedCount}{' '}
+                  {unitBlockModal.bedCount === 1 ? 'bed slot' : 'bed slots'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUnitBlockModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label="Close unit block modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleConfirmUnitBlockToggle}
+              className="flex flex-col flex-1 min-h-0 overflow-hidden"
+            >
+              <div className="flex-1 overflow-y-auto min-h-0 p-4 sm:p-6 space-y-4">
+                {formError && (
+                  <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                    {formError}
+                  </div>
+                )}
+
+                {unitBlockModal.action === 'block' ? (
+                  <>
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 space-y-1">
+                      <p className="font-semibold text-slate-900">
+                        Decommission Unit from Active Capacity
+                      </p>
+                      <p>
+                        All {unitBlockModal.bedCount} bed(s) in this unit will be marked{' '}
+                        <strong>Blocked Off</strong> and excluded from Vacant capacity,
+                        Dashboard bed totals, bed assignment dropdowns, and Optimal
+                        Potential Revenue calculations. All historical stays and payments
+                        remain untouched.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="unit-block-reason"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Reason for Blocking Off / Decommissioning
+                      </label>
+                      <input
+                        id="unit-block-reason"
+                        type="text"
+                        required
+                        maxLength={160}
+                        value={unitBlockReason}
+                        onChange={(e) => setUnitBlockReason(e.target.value)}
+                        placeholder="Legacy / Decommissioned Unit"
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
+                    <p className="font-semibold">
+                      Restore Unit to Active Vacant Capacity
+                    </p>
+                    <p>
+                      All {unitBlockModal.bedCount} blocked-off bed(s) in{' '}
+                      <span className="font-mono font-semibold">
+                        {unitBlockModal.unitPrefix}
+                      </span>{' '}
+                      will be restored to <strong>Vacant</strong> and become available for
+                      new resident assignments and active capacity counts.
+                    </p>
+                    {unitBlockModal.currentReason && (
+                      <p className="text-emerald-800 pt-1">
+                        Previous note: {unitBlockModal.currentReason}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-100 bg-slate-50/50 flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setUnitBlockModal(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className={`px-4 py-2 text-xs font-semibold text-white rounded-lg disabled:opacity-60 cursor-pointer ${
+                    unitBlockModal.action === 'block'
+                      ? 'bg-slate-800 hover:bg-slate-900'
+                      : 'bg-emerald-700 hover:bg-emerald-800'
+                  }`}
+                >
+                  {submitting
+                    ? unitBlockModal.action === 'block'
+                      ? 'Blocking Off...'
+                      : 'Re-Opening...'
+                    : unitBlockModal.action === 'block'
+                      ? 'Confirm Block Off Unit'
+                      : 'Confirm Re-Open Unit'}
+                </button>
               </div>
             </form>
           </div>

@@ -21,6 +21,7 @@ import {
   HOSTEL_LOCATIONS,
   HostelLocation,
   ID_REGEX,
+  isRoomDecommissioned,
   MONTH_REGEX,
   OCCUPANCY_MODES,
   OCCUPANT_TYPES,
@@ -737,7 +738,8 @@ export function BulkImportModal({
                 (r) =>
                   r.location === room.location &&
                   r.block === room.block &&
-                  r.unitNo === room.unitNo
+                  r.unitNo === room.unitNo &&
+                  !isRoomDecommissioned(r)
               )
               .sort((a, b) =>
                 a.bedSlot.localeCompare(b.bedSlot, undefined, { numeric: true })
@@ -781,7 +783,9 @@ export function BulkImportModal({
           if (!room) {
             errors.push(`Room ID ${assignedRoomId} not found`);
           } else if (status === 'Active') {
-            if (room.status !== 'Vacant') {
+            if (isRoomDecommissioned(room)) {
+              errors.push(`Room ${room.roomId} is Blocked Off / Decommissioned`);
+            } else if (room.status !== 'Vacant') {
               errors.push(`Room ${room.roomId} is ${room.status} (must be Vacant)`);
             } else if (claimedRoomsInFile.has(room.roomId)) {
               errors.push(

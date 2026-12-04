@@ -32,6 +32,7 @@ import {
   HOSTEL_OPERATION_START_MONTH,
   HostelLocation,
   isCashPaymentType,
+  isRoomDecommissioned,
   isSettledPaymentStatus,
   MONTH_REGEX,
   Payment,
@@ -113,6 +114,8 @@ interface UnitSummaryRow {
   periodOutstanding: number;
   isArchived?: boolean;
   isConsolidatedLegacy?: boolean;
+  isUnitBlockedOff?: boolean;
+  blockedOffBeds?: number;
   legacySourceCount?: number;
 }
 
@@ -455,6 +458,8 @@ export function ReportsTab({
       paymentRecordCount: number;
       isArchived: boolean;
       isConsolidatedLegacy: boolean;
+      isUnitBlockedOff: boolean;
+      blockedOffBeds: number;
     }
 
     const unitsByKey = new Map<string, UnitAccumulator>();
@@ -513,6 +518,8 @@ export function ReportsTab({
           paymentRecordCount: 0,
           isArchived: true,
           isConsolidatedLegacy: true,
+          isUnitBlockedOff: false,
+          blockedOffBeds: 0,
         };
         unitsByKey.set(JATI_PAST_UNIT_KEY, existing);
       }
@@ -524,12 +531,16 @@ export function ReportsTab({
     for (const r of rooms) {
       if (isJatiPastRoom(r)) {
         const legacyAcc = ensureJatiPastAccumulator();
-        legacyAcc.configuredBedsCount += 1;
-        legacyAcc.totalBeds += 1;
-        legacyAcc.optimalMonthlyRent = roundMoney(
-          legacyAcc.optimalMonthlyRent + (r.monthlyRate || 0)
-        );
-        applyRoomCapacityToAccumulator(legacyAcc, r, true);
+        if (isRoomDecommissioned(r)) {
+          legacyAcc.blockedOffBeds += 1;
+        } else {
+          legacyAcc.configuredBedsCount += 1;
+          legacyAcc.totalBeds += 1;
+          legacyAcc.optimalMonthlyRent = roundMoney(
+            legacyAcc.optimalMonthlyRent + (r.monthlyRate || 0)
+          );
+          applyRoomCapacityToAccumulator(legacyAcc, r, true);
+        }
         if (typeof r.monthlyRate === 'number' && r.monthlyRate >= 0) {
           legacyAcc.observedRates.add(roundMoney(r.monthlyRate));
         }
@@ -551,6 +562,12 @@ export function ReportsTab({
       const sortedBeds = [...unitRooms].sort((a, b) =>
         a.bedSlot.localeCompare(b.bedSlot, undefined, { numeric: true })
       );
+      const activeCapacityBeds = sortedBeds.filter(
+        (b) => !isRoomDecommissioned(b)
+      );
+      const blockedOffBedsCount = sortedBeds.length - activeCapacityBeds.length;
+      const isUnitBlockedOff =
+        sortedBeds.length > 0 && activeCapacityBeds.length === 0;
       const sample = sortedBeds[0];
       const prefix = getLocationPrefix(sample.location);
       const blk = sanitizeIdSegment(sample.block) || 'X';
@@ -561,14 +578,23 @@ export function ReportsTab({
         !sortedBeds[0].roomId.toUpperCase().startsWith(`${defaultUnitCode}-`)
           ? sortedBeds[0].roomId
           : defaultUnitCode;
-      const totalBeds = sortedBeds.length;
+      const totalBeds = activeCapacityBeds.length;
       const optimalMonthlyRent = roundMoney(
-        sortedBeds.reduce((sum, bed) => sum + (bed.monthlyRate || 0), 0)
+        activeCapacityBeds.reduce((sum, bed) => sum + (bed.monthlyRate || 0), 0)
       );
       const standardMonthlyRate =
-        totalBeds > 0 ? roundMoney(optimalMonthlyRent / totalBeds) : 0;
+        activeCapacityBeds.length > 0
+          ? roundMoney(optimalMonthlyRent / activeCapacityBeds.length)
+          : sortedBeds.length > 0
+            ? roundMoney(
+                sortedBeds.reduce((sum, bed) => sum + (bed.monthlyRate || 0), 0) /
+                  sortedBeds.length
+              )
+            : 0;
+      const rateSourceBeds =
+        activeCapacityBeds.length > 0 ? activeCapacityBeds : sortedBeds;
       const observedRates = new Set<number>(
-        sortedBeds.map((b) => roundMoney(b.monthlyRate || 0))
+        rateSourceBeds.map((b) => roundMoney(b.monthlyRate || 0))
       );
 
       const unitAcc: UnitAccumulator = {
@@ -579,7 +605,7 @@ export function ReportsTab({
         unitNo: sample.unitNo,
         bedLabels: sortedBeds.map((b) => b.bedSlot),
         totalBeds,
-        configuredBedsCount: totalBeds,
+        configuredBedsCount: activeCapacityBeds.length,
         optimalMonthlyRent,
         standardMonthlyRate,
         observedRates,
@@ -593,8 +619,10 @@ export function ReportsTab({
         paymentRecordCount: 0,
         isArchived: false,
         isConsolidatedLegacy: false,
+        isUnitBlockedOff,
+        blockedOffBeds: blockedOffBedsCount,
       };
-      for (const bed of sortedBeds) {
+      for (const bed of activeCapacityBeds) {
         applyRoomCapacityToAccumulator(unitAcc, bed, true);
       }
 
@@ -664,6 +692,8 @@ export function ReportsTab({
             paymentRecordCount: 0,
             isArchived: true,
             isConsolidatedLegacy: false,
+            isUnitBlockedOff: false,
+            blockedOffBeds: 0,
           };
           applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
           unitsByKey.set(newKey, acc);
@@ -699,6 +729,8 @@ export function ReportsTab({
             paymentRecordCount: 0,
             isArchived: true,
             isConsolidatedLegacy: false,
+            isUnitBlockedOff: false,
+            blockedOffBeds: 0,
           };
           applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
           unitsByKey.set(newKey, acc);
@@ -844,10 +876,10 @@ export function ReportsTab({
       }
     }
 
-    // 3. Convert accumulators into sorted UnitSummaryRow objects (omitting empty archived/legacy rows)
+    // 3. Convert accumulators into sorted UnitSummaryRow objects (omitting empty archived/legacy/blocked-off rows)
     const allUnitRows: UnitSummaryRow[] = Array.from(unitsByKey.values())
       .filter((acc) => {
-        if (!acc.isArchived && !acc.isConsolidatedLegacy) {
+        if (!acc.isArchived && !acc.isConsolidatedLegacy && !acc.isUnitBlockedOff) {
           return true;
         }
         const periodTenants = visibleMonthIndices.reduce(
@@ -929,6 +961,8 @@ export function ReportsTab({
           periodOutstanding: roundMoney(periodExpected - periodActual),
           isArchived: acc.isArchived,
           isConsolidatedLegacy: acc.isConsolidatedLegacy,
+          isUnitBlockedOff: acc.isUnitBlockedOff,
+          blockedOffBeds: acc.blockedOffBeds,
           legacySourceCount: acc.legacySourceUnits.size,
         };
       })
@@ -1536,14 +1570,17 @@ export function ReportsTab({
         : (s.hostelLocation || 'Unassigned') === activeManagementLocation
     );
 
-    const unitCaps = Array.from(
-      computeUnitCapacities(scopedRooms, scopedStudents).values()
+    const activeScopedRooms = scopedRooms.filter(
+      (r) => !isRoomDecommissioned(r)
     );
-    const totalBeds = scopedRooms.length;
-    const activeOccupiedBeds = scopedRooms.filter(
+    const unitCaps = Array.from(
+      computeUnitCapacities(activeScopedRooms, scopedStudents).values()
+    );
+    const totalBeds = activeScopedRooms.length;
+    const activeOccupiedBeds = activeScopedRooms.filter(
       (r) => r.status === 'Occupied'
     ).length;
-    const blockedBeds = scopedRooms.filter(
+    const blockedBeds = activeScopedRooms.filter(
       (r) => r.status === 'Reserved / Blocked'
     ).length;
     const occupiedBedsFromUnits = unitCaps.reduce(
@@ -2867,14 +2904,18 @@ export function ReportsTab({
                   className={`group transition-colors print:break-inside-avoid ${
                     row.isConsolidatedLegacy
                       ? 'bg-amber-50/35 hover:bg-amber-50/70'
-                      : 'hover:bg-slate-50/90'
+                      : row.isUnitBlockedOff
+                        ? 'bg-slate-50/70 hover:bg-slate-100/70'
+                        : 'hover:bg-slate-50/90'
                   }`}
                 >
                   <td
                     className={`sticky left-0 z-10 px-3 py-2 border-r border-slate-200 whitespace-nowrap shadow-[2px_0_4px_-2px_rgba(0,0,0,0.06)] print:static print:shadow-none print:px-1 print:py-1 ${
                       row.isConsolidatedLegacy
                         ? 'bg-amber-50/60 group-hover:bg-amber-50'
-                        : 'bg-white group-hover:bg-slate-50'
+                        : row.isUnitBlockedOff
+                          ? 'bg-slate-50 group-hover:bg-slate-100'
+                          : 'bg-white group-hover:bg-slate-50'
                     }`}
                   >
                     <div className="font-mono font-semibold text-slate-900">
@@ -2886,7 +2927,13 @@ export function ReportsTab({
                             (row.legacySourceCount || 1) === 1 ? '' : 's'
                           })`
                         : `Blk ${row.block} · Unit ${row.unitNo}${
-                            row.isArchived ? ' · Archived' : ''
+                            row.isUnitBlockedOff
+                              ? ' · Blocked Off'
+                              : row.blockedOffBeds && row.blockedOffBeds > 0
+                                ? ` · ${row.blockedOffBeds} Blocked`
+                                : row.isArchived
+                                  ? ' · Archived'
+                                  : ''
                           }`}
                     </div>
                   </td>

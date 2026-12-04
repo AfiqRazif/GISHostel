@@ -17,7 +17,15 @@ import {
   syncStaffUserRecord,
   upsertPresenceHeartbeat,
 } from './lib/hostelService';
-import type { ActiveSession, Payment, Room, StaffUser, Student, TabKey } from './types/hostel';
+import {
+  isRoomDecommissioned,
+  type ActiveSession,
+  type Payment,
+  type Room,
+  type StaffUser,
+  type Student,
+  type TabKey,
+} from './types/hostel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignInScreen } from './components/SignInScreen';
 import { Sidebar, type SidebarMode } from './components/Sidebar';
@@ -421,18 +429,18 @@ function HostelPortal() {
     students.length === 0 &&
     payments.length === 0;
 
-  const sidebarCounts = useMemo(
-    () => ({
-      vacantBeds: rooms.filter((r) => r.status === 'Vacant').length,
-      totalBeds: rooms.length,
+  const sidebarCounts = useMemo(() => {
+    const activeRooms = rooms.filter((r) => !isRoomDecommissioned(r));
+    return {
+      vacantBeds: activeRooms.filter((r) => r.status === 'Vacant').length,
+      totalBeds: activeRooms.length,
       activeStudents: students.filter((s) => s.status === 'Active').length,
       pendingPayments: payments.filter(
         (p) => p.status === 'Pending' || p.status === 'Overdue'
       ).length,
       staffUsers: staffUsers.length,
-    }),
-    [rooms, students, payments, staffUsers]
-  );
+    };
+  }, [rooms, students, payments, staffUsers]);
 
   const handleLoadSampleData = async () => {
     const actorEmail = currentStaffUser?.email || user?.email;

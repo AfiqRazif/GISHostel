@@ -42,9 +42,9 @@
         },
         "status": {
           "type": "string",
-          "enum": ["Vacant", "Occupied", "Maintenance", "Reserved / Blocked"],
+          "enum": ["Vacant", "Occupied", "Maintenance", "Reserved / Blocked", "Blocked"],
           "maxLength": 32,
-          "description": "Current occupancy, exclusive block, or maintenance status"
+          "description": "Current occupancy, exclusive block, maintenance, or unit decommissioned status"
         },
         "currentStudentId": {
           "type": "string",
@@ -59,12 +59,21 @@
         "statusNote": {
           "type": "string",
           "maxLength": 160,
-          "description": "Optional note such as Exclusive Unit resident attribution"
+          "description": "Optional note such as Exclusive Unit resident attribution or unit block-off reason"
         },
         "exclusiveResidentId": {
           "type": "string",
           "maxLength": 64,
           "description": "Nullable residentId who holds whole-unit exclusive lock on this bed"
+        },
+        "isBlockedOff": {
+          "type": "boolean",
+          "description": "True when the unit or bed is blocked off / decommissioned from active hostel capacity"
+        },
+        "blockedReason": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Nullable reason explaining why the unit or bed is blocked off / decommissioned"
         },
         "updatedBy": {
           "type": "string",

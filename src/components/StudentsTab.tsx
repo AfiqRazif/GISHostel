@@ -49,6 +49,7 @@ import {
   getTodayISO,
   HOSTEL_LOCATIONS,
   isRentCreditType,
+  isRoomDecommissioned,
   normalizeAssignableOccupancyMode,
   OCCUPANCY_MODES,
   OccupancyMode,
@@ -383,11 +384,15 @@ export function StudentsTab({
   }, [rooms]);
 
   const vacantRooms = useMemo(() => {
-    return allRoomsSorted.filter((r) => r.status === 'Vacant');
+    return allRoomsSorted.filter(
+      (r) => r.status === 'Vacant' && !isRoomDecommissioned(r)
+    );
   }, [allRoomsSorted]);
 
   const registerRoomChoices = useMemo(() => {
-    return regStatus === 'Checked-Out' ? allRoomsSorted : vacantRooms;
+    return regStatus === 'Checked-Out'
+      ? allRoomsSorted.filter((r) => !isRoomDecommissioned(r))
+      : vacantRooms;
   }, [regStatus, allRoomsSorted, vacantRooms]);
 
   const selectedRegisterRoom = useMemo(() => {
@@ -410,7 +415,8 @@ export function StudentsTab({
           r.location === selectedRegisterRoom.location &&
           r.block === selectedRegisterRoom.block &&
           r.unitNo === selectedRegisterRoom.unitNo &&
-          r.status === 'Vacant'
+          r.status === 'Vacant' &&
+          !isRoomDecommissioned(r)
       )
       .sort((a, b) => a.bedSlot.localeCompare(b.bedSlot, undefined, { numeric: true }));
 
@@ -756,7 +762,9 @@ export function StudentsTab({
       );
     };
     const legacyBeds = allRoomsSorted.filter(isLegacyBed);
-    const activeBeds = allRoomsSorted.filter((r) => !isLegacyBed(r));
+    const activeBeds = allRoomsSorted.filter(
+      (r) => !isLegacyBed(r) && !isRoomDecommissioned(r)
+    );
     return { legacyBeds, activeBeds };
   }, [allRoomsSorted]);
 
@@ -1088,7 +1096,10 @@ export function StudentsTab({
   const handleRegStatusChange = (nextStatus: 'Active' | 'Checked-Out') => {
     setRegStatus(nextStatus);
     if (!regRoomId) return;
-    const choices = nextStatus === 'Checked-Out' ? allRoomsSorted : vacantRooms;
+    const choices =
+      nextStatus === 'Checked-Out'
+        ? allRoomsSorted.filter((r) => !isRoomDecommissioned(r))
+        : vacantRooms;
     if (!choices.some((r) => r.roomId === regRoomId)) {
       const fallback = choices[0] || null;
       setRegRoomId(fallback ? fallback.roomId : '');
@@ -2598,7 +2609,8 @@ export function StudentsTab({
                           <optgroup label="Legacy / Consolidated Beds">
                             {legacyAndRegularRooms.legacyBeds.map((r) => (
                               <option key={r.roomId} value={r.roomId}>
-                                {r.roomId} ({r.location === 'Apartment Desa Jati 2' ? 'DJ2' : 'NSQ'} · {r.status}
+                                {r.roomId} ({r.location === 'Apartment Desa Jati 2' ? 'DJ2' : 'NSQ'} ·{' '}
+                                {isRoomDecommissioned(r) ? 'Blocked Off' : r.status}
                                 {r.currentStudentName ? ` — ${r.currentStudentName}` : ''})
                               </option>
                             ))}
@@ -7528,11 +7540,19 @@ export function StudentsTab({
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                     >
                       <option value="">Select Room / Bed...</option>
-                      {allRoomsSorted.map((r) => (
-                        <option key={r.roomId} value={r.roomId}>
-                          {r.roomId} — {r.location} [{r.status}]
-                        </option>
-                      ))}
+                      {allRoomsSorted
+                        .filter(
+                          (r) =>
+                            !isRoomDecommissioned(r) ||
+                            normalizeRoomIdKey(r.roomId) ===
+                              normalizeRoomIdKey(stayRoomId)
+                        )
+                        .map((r) => (
+                          <option key={r.roomId} value={r.roomId}>
+                            {r.roomId} — {r.location} [
+                            {isRoomDecommissioned(r) ? 'Blocked Off' : r.status}]
+                          </option>
+                        ))}
                     </select>
                   ) : (
                     <input

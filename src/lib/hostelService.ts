@@ -39,6 +39,7 @@ import {
   generateReceiptNumber,
   getCurrentMonthISO,
   getDefaultUpfrontFees,
+  getLocationPrefix,
   getNormalizedStayHistory,
   getPaymentReceiptNo,
   getRentRefundWaivedAmount,
@@ -46,6 +47,7 @@ import {
   HostelLocation,
   ID_REGEX,
   isRentCreditType,
+  isRoomDecommissioned,
   isSettledPaymentStatus,
   MONTH_REGEX,
   MonthlyLedgerRow,
@@ -98,10 +100,14 @@ export interface UnitCapacitySummary {
   unitNo: string;
   rooms: Room[];
   totalBeds: number;
+  configuredTotalBeds: number;
   occupiedBeds: number;
   availableBeds: number;
   blockedBeds: number;
   maintenanceBeds: number;
+  blockedOffBeds: number;
+  isUnitBlockedOff: boolean;
+  blockedReason: string | null;
   standardMonthlyRate: number;
   activeOccupants: UnitOccupantInfo[];
 }
@@ -132,12 +138,22 @@ export function computeUnitCapacities(
       a.bedSlot.localeCompare(b.bedSlot, undefined, { numeric: true })
     );
     const first = sortedRooms[0];
-    const totalBeds = sortedRooms.length;
-    const availableBeds = sortedRooms.filter((r) => r.status === 'Vacant').length;
-    const blockedBeds = sortedRooms.filter(
+    const configuredTotalBeds = sortedRooms.length;
+    const blockedOffRooms = sortedRooms.filter((r) => isRoomDecommissioned(r));
+    const activeCapacityRooms = sortedRooms.filter(
+      (r) => !isRoomDecommissioned(r)
+    );
+    const blockedOffBeds = blockedOffRooms.length;
+    const isUnitBlockedOff =
+      sortedRooms.length > 0 && activeCapacityRooms.length === 0;
+    const totalBeds = activeCapacityRooms.length;
+    const availableBeds = activeCapacityRooms.filter(
+      (r) => r.status === 'Vacant'
+    ).length;
+    const blockedBeds = activeCapacityRooms.filter(
       (r) => r.status === 'Reserved / Blocked'
     ).length;
-    const maintenanceBeds = sortedRooms.filter(
+    const maintenanceBeds = activeCapacityRooms.filter(
       (r) => r.status === 'Maintenance'
     ).length;
 
@@ -145,7 +161,7 @@ export function computeUnitCapacities(
     const activeOccupants: UnitOccupantInfo[] = [];
     let occupiedBeds = 0;
 
-    for (const r of sortedRooms) {
+    for (const r of activeCapacityRooms) {
       if (r.status === 'Occupied' && r.currentStudentId) {
         if (!seenStudentIds.has(r.currentStudentId)) {
           seenStudentIds.add(r.currentStudentId);
@@ -158,7 +174,7 @@ export function computeUnitCapacities(
                     1,
                     resolveBedsOccupiedCount(mode, stu.bedsOccupied, true),
                     1 +
-                      sortedRooms.filter(
+                      activeCapacityRooms.filter(
                         (sib) =>
                           sib.roomId !== r.roomId &&
                           sib.status === 'Reserved / Blocked' &&
@@ -188,10 +204,10 @@ export function computeUnitCapacities(
 
     // Fallback: if no student match existed for some blocked beds or legacy whole-unit blocks,
     // ensure occupiedBeds reflects resident-blocked slots without double-counting.
-    const residentBlockedCount = sortedRooms.filter(
+    const residentBlockedCount = activeCapacityRooms.filter(
       (r) => r.status === 'Reserved / Blocked' && Boolean(r.exclusiveResidentId)
     ).length;
-    const rawOccupiedRoomCount = sortedRooms.filter(
+    const rawOccupiedRoomCount = activeCapacityRooms.filter(
       (r) => r.status === 'Occupied'
     ).length;
     occupiedBeds = Math.min(
@@ -200,9 +216,15 @@ export function computeUnitCapacities(
     );
 
     const standardMonthlyRate =
+      activeCapacityRooms.find((r) => r.monthlyRate > 0)?.monthlyRate ??
       sortedRooms.find((r) => r.monthlyRate > 0)?.monthlyRate ??
       first.monthlyRate ??
       0;
+
+    const blockedReason =
+      blockedOffRooms
+        .map((r) => (r.blockedReason || r.statusNote || '').trim())
+        .find(Boolean) || null;
 
     result.set(unitKey, {
       unitKey,
@@ -211,10 +233,14 @@ export function computeUnitCapacities(
       unitNo: first.unitNo,
       rooms: sortedRooms,
       totalBeds,
+      configuredTotalBeds,
       occupiedBeds,
       availableBeds,
       blockedBeds,
       maintenanceBeds,
+      blockedOffBeds,
+      isUnitBlockedOff,
+      blockedReason,
       standardMonthlyRate,
       activeOccupants,
     });
@@ -238,7 +264,7 @@ export function getUnitAvailabilityForRoom(
   excludeStudentId?: string | null,
   prevOccupancyMode?: OccupancyMode | null
 ): UnitAvailabilityInfo {
-  if (!targetRoom) {
+  if (!targetRoom || isRoomDecommissioned(targetRoom)) {
     return {
       unitRooms: [],
       totalBeds: 0,
@@ -252,7 +278,8 @@ export function getUnitAvailabilityForRoom(
     (r) =>
       r.location === targetRoom.location &&
       r.block === targetRoom.block &&
-      r.unitNo === targetRoom.unitNo
+      r.unitNo === targetRoom.unitNo &&
+      !isRoomDecommissioned(r)
   );
 
   const isReclaimable = (r: Room): boolean => {
@@ -351,8 +378,12 @@ function queueReserveForResident(
   simStatus: Map<string, RoomStatus>
 ): { resolvedBedsOccupied: number; blockedSiblings: string[] } {
   const targetSimStatus = simStatus.get(targetRoom.roomId) ?? targetRoom.status;
-  if (targetSimStatus !== 'Vacant') {
-    throw new Error(`Room "${targetRoom.roomId}" is no longer Vacant.`);
+  if (isRoomDecommissioned(targetRoom) || targetSimStatus !== 'Vacant') {
+    throw new Error(
+      isRoomDecommissioned(targetRoom) || targetSimStatus === 'Blocked'
+        ? `Room "${targetRoom.roomId}" is blocked off / decommissioned and cannot be assigned.`
+        : `Room "${targetRoom.roomId}" is no longer Vacant.`
+    );
   }
 
   const unitRooms = allRooms
@@ -360,7 +391,8 @@ function queueReserveForResident(
       (r) =>
         r.location === targetRoom.location &&
         r.block === targetRoom.block &&
-        r.unitNo === targetRoom.unitNo
+        r.unitNo === targetRoom.unitNo &&
+        !isRoomDecommissioned(r)
     )
     .sort((a, b) => a.bedSlot.localeCompare(b.bedSlot, undefined, { numeric: true }));
 
@@ -724,7 +756,7 @@ export interface CreateRoomInput {
   unitNo: string;
   bedSlot: string;
   monthlyRate: number;
-  status: 'Vacant' | 'Maintenance';
+  status: 'Vacant' | 'Maintenance' | 'Blocked';
 }
 
 export async function createRoom(input: CreateRoomInput, staffEmail: string): Promise<void> {
@@ -749,6 +781,7 @@ export async function createRoom(input: CreateRoomInput, staffEmail: string): Pr
     if (existing.exists()) {
       throw new Error(`Room ID "${roomId}" already exists in inventory.`);
     }
+    const isBlockedStatus = input.status === 'Blocked';
     await setDoc(roomRef, {
       roomId,
       location: input.location,
@@ -759,8 +792,10 @@ export async function createRoom(input: CreateRoomInput, staffEmail: string): Pr
       status: input.status,
       currentStudentId: null,
       currentStudentName: null,
-      statusNote: null,
+      statusNote: isBlockedStatus ? 'Decommissioned' : null,
       exclusiveResidentId: null,
+      isBlockedOff: isBlockedStatus,
+      blockedReason: isBlockedStatus ? 'Decommissioned' : null,
       updatedBy: email,
       updatedAt: serverTimestamp(),
     });
@@ -830,6 +865,8 @@ export async function bulkCreateBeds(
         currentStudentName: null,
         statusNote: null,
         exclusiveResidentId: null,
+        isBlockedOff: false,
+        blockedReason: null,
         updatedBy: email,
         updatedAt: serverTimestamp(),
       });
@@ -901,6 +938,16 @@ export async function updateRoomDetails(
   if (room.status !== 'Reserved / Blocked' && input.status === 'Reserved / Blocked') {
     throw new Error(
       'Reserved / Blocked status is automatically managed by Whole Unit Exclusive residency.'
+    );
+  }
+  if (room.status === 'Blocked' && input.status !== 'Blocked') {
+    throw new Error(
+      'This bed is Blocked Off / Decommissioned. Use "Re-Open Unit" on the unit card to restore it to Vacant capacity.'
+    );
+  }
+  if (room.status !== 'Blocked' && input.status === 'Blocked') {
+    throw new Error(
+      'Use "Block Off Unit" on the unit card to block off and decommission beds in a unit.'
     );
   }
 
@@ -992,6 +1039,8 @@ export async function updateRoomDetails(
         currentStudentName: room.currentStudentName ?? null,
         statusNote: room.statusNote ?? null,
         exclusiveResidentId: room.exclusiveResidentId ?? null,
+        isBlockedOff: Boolean(room.isBlockedOff || input.status === 'Blocked'),
+        blockedReason: room.blockedReason ?? null,
         updatedBy: email,
         updatedAt: serverTimestamp(),
       });
@@ -1341,6 +1390,11 @@ export async function remapOrphanRoomId(
     let roomOccupancyPayload: Record<string, unknown> | null = null;
 
     if (activeIncoming) {
+      if (isRoomDecommissioned(targetRoom)) {
+        throw new Error(
+          `Target bed "${canonicalTargetRoomId}" is Blocked Off / Decommissioned and cannot be assigned to Active resident ${activeIncoming.fullName}. Choose an active Vacant bed instead.`
+        );
+      }
       if (
         targetRoom.status === 'Occupied' &&
         targetRoom.currentStudentId &&
@@ -1380,7 +1434,10 @@ export async function remapOrphanRoomId(
         updatedBy: email,
         updatedAt: serverTimestamp(),
       };
-    } else if (targetRoom.status !== 'Occupied' || !targetRoom.currentStudentId) {
+    } else if (
+      !isRoomDecommissioned(targetRoom) &&
+      (targetRoom.status !== 'Occupied' || !targetRoom.currentStudentId)
+    ) {
       const activeOnTarget = Array.from(studentById.values()).find(
         (st) =>
           st.status === 'Active' &&
@@ -1502,6 +1559,193 @@ export async function deleteVacantRoom(room: Room): Promise<void> {
     await deleteDoc(doc(db, 'rooms', room.roomId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+function doesRoomMatchUnitPrefix(
+  room: Room,
+  location: string,
+  unitPrefix: string
+): boolean {
+  const cleanLoc = (location || '').trim().toUpperCase();
+  const roomLoc = (room.location || '').trim().toUpperCase();
+  if (cleanLoc && roomLoc !== cleanLoc) return false;
+
+  const target = (unitPrefix || '').trim().toUpperCase();
+  if (!target) return false;
+
+  const locPrefix = getLocationPrefix(room.location).toUpperCase();
+  const cleanBlk = sanitizeIdSegment(room.block).toUpperCase() || 'X';
+  const cleanUnit = sanitizeIdSegment(room.unitNo).toUpperCase() || '00';
+  const rawBlk = (room.block || '').trim().toUpperCase();
+  const rawUnit = (room.unitNo || '').trim().toUpperCase();
+
+  const candidates = [
+    getUnitKey(room).trim().toUpperCase(),
+    `${rawBlk}::${rawUnit}`,
+    `${locPrefix}-${rawBlk}-${rawUnit}`,
+    `${locPrefix}-${cleanBlk}-${cleanUnit}`,
+    `${rawBlk}-${rawUnit}`,
+    rawUnit,
+    (room.roomId || '').trim().toUpperCase(),
+  ];
+
+  if (candidates.some((c) => c === target)) {
+    return true;
+  }
+  if (target.includes('-') && (room.roomId || '').trim().toUpperCase().startsWith(`${target}-`)) {
+    return true;
+  }
+  return false;
+}
+
+export async function toggleUnitBlockOff(
+  location: HostelLocation | string,
+  unitPrefix: string,
+  block: boolean,
+  reason: string,
+  updatedBy: string
+): Promise<{
+  updatedCount: number;
+  location: string;
+  unitPrefix: string;
+  blocked: boolean;
+  reason: string;
+}> {
+  const email = assertStaffEmail(updatedBy);
+  const cleanLocation = (location || '').trim();
+  const cleanPrefix = (unitPrefix || '').trim();
+  const cleanReason =
+    (reason || '').trim().slice(0, FIELD_LIMITS.blockedReason.max) ||
+    'Legacy / Decommissioned Unit';
+
+  if (!cleanLocation || !cleanPrefix) {
+    throw new Error('Location and Unit identifier are required.');
+  }
+
+  try {
+    const roomsSnap = await getDocs(
+      query(collection(db, 'rooms'), where('location', '==', cleanLocation))
+    );
+    const allLocRooms = roomsSnap.docs.map((d) => ({
+      ...(d.data() as Room),
+      roomId: (d.data() as Room).roomId || d.id,
+    }));
+
+    const unitRooms = allLocRooms.filter((r) =>
+      doesRoomMatchUnitPrefix(r, cleanLocation, cleanPrefix)
+    );
+
+    if (unitRooms.length === 0) {
+      throw new Error(`No beds found for unit "${cleanPrefix}" in ${cleanLocation}.`);
+    }
+
+    if (block) {
+      const unitRoomIdsNorm = new Set(
+        unitRooms.map((r) => normalizeRoomIdKey(r.roomId)).filter(Boolean)
+      );
+
+      const blockers = new Set<string>();
+      for (const r of unitRooms) {
+        if (
+          r.status === 'Occupied' ||
+          Boolean(r.currentStudentId) ||
+          r.status === 'Reserved / Blocked' ||
+          Boolean(r.exclusiveResidentId)
+        ) {
+          const holder =
+            r.currentStudentName ||
+            r.currentStudentId ||
+            r.exclusiveResidentId ||
+            r.roomId;
+          blockers.add(`${holder} (${r.roomId})`);
+        }
+      }
+
+      const activeStudentsSnap = await getDocs(
+        query(collection(db, 'students'), where('status', '==', 'Active'))
+      );
+      activeStudentsSnap.forEach((docSnap) => {
+        const s = docSnap.data() as Student;
+        const normAssigned = normalizeRoomIdKey(s.assignedRoomId);
+        if (normAssigned && unitRoomIdsNorm.has(normAssigned)) {
+          blockers.add(`${s.fullName} (${s.studentId} · ${s.assignedRoomId})`);
+        }
+      });
+
+      if (blockers.size > 0) {
+        const list = Array.from(blockers).slice(0, 5).join(', ');
+        const extra = blockers.size > 5 ? ` and ${blockers.size - 5} more` : '';
+        throw new Error(
+          `Cannot block off unit "${cleanPrefix}": Active resident(s) still assigned — ${list}${extra}. Move or check out all Active residents first.`
+        );
+      }
+    }
+
+    let batch = writeBatch(db);
+    let opsInBatch = 0;
+    let updatedCount = 0;
+
+    const flushBatchIfNeeded = async () => {
+      if (opsInBatch >= ROOM_SYNC_BATCH_LIMIT) {
+        await batch.commit();
+        batch = writeBatch(db);
+        opsInBatch = 0;
+      }
+    };
+
+    for (const r of unitRooms) {
+      if (!block && (r.status === 'Occupied' || r.status === 'Reserved / Blocked' || Boolean(r.currentStudentId))) {
+        continue;
+      }
+      await flushBatchIfNeeded();
+      if (block) {
+        batch.update(doc(db, 'rooms', r.roomId), {
+          status: 'Blocked',
+          isBlockedOff: true,
+          blockedReason: cleanReason,
+          statusNote: cleanReason,
+          currentStudentId: null,
+          currentStudentName: null,
+          exclusiveResidentId: null,
+          updatedBy: email,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.update(doc(db, 'rooms', r.roomId), {
+          status: 'Vacant',
+          isBlockedOff: false,
+          blockedReason: null,
+          statusNote: null,
+          updatedBy: email,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      opsInBatch += 1;
+      updatedCount += 1;
+    }
+
+    if (opsInBatch > 0) {
+      await batch.commit();
+    }
+
+    return {
+      updatedCount,
+      location: cleanLocation,
+      unitPrefix: cleanPrefix,
+      blocked: block,
+      reason: block ? cleanReason : '',
+    };
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Cannot block off unit') ||
+        error.message.includes('No beds found') ||
+        error.message.includes('required'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, 'rooms');
   }
 }
 
@@ -1648,8 +1892,12 @@ export async function registerStudent(
     if (input.checkOutDate < input.checkInDate) {
       throw new Error('Check-Out Date cannot be earlier than Check-In Date.');
     }
-  } else if (!isUnassigned && selectedRoom.status !== 'Vacant') {
-    throw new Error('Selected room is no longer Vacant. Please choose another available bed.');
+  } else if (!isUnassigned && (isRoomDecommissioned(selectedRoom) || selectedRoom.status !== 'Vacant')) {
+    throw new Error(
+      isRoomDecommissioned(selectedRoom)
+        ? `Selected room "${selectedRoom.roomId}" is blocked off / decommissioned and cannot be assigned.`
+        : 'Selected room is no longer Vacant. Please choose another available bed.'
+    );
   }
 
   const regCheckOutReason =
@@ -1818,8 +2066,17 @@ export async function registerStudent(
     if (input.status === 'Active') {
       const roomRef = doc(db, 'rooms', selectedRoom.roomId);
       const freshRoom = await getDoc(roomRef);
-      if (!freshRoom.exists() || freshRoom.data()?.status !== 'Vacant') {
-        throw new Error(`Room "${selectedRoom.roomId}" is not currently Vacant.`);
+      const freshRoomData = freshRoom.data() as Room | undefined;
+      if (
+        !freshRoom.exists() ||
+        freshRoomData?.status !== 'Vacant' ||
+        freshRoomData?.isBlockedOff === true
+      ) {
+        throw new Error(
+          freshRoomData?.status === 'Blocked' || freshRoomData?.isBlockedOff
+            ? `Room "${selectedRoom.roomId}" is blocked off / decommissioned.`
+            : `Room "${selectedRoom.roomId}" is not currently Vacant.`
+        );
       }
 
       const simStatus = buildSimulatedOccupancyMap(allRooms);
@@ -2200,13 +2457,26 @@ export async function updateStudentRecord(
     }
 
     if (currentStudent.status === 'Checked-Out' && input.status === 'Active') {
-      if (!input.newRoom || input.newRoom.status !== 'Vacant') {
+      if (
+        !input.newRoom ||
+        isRoomDecommissioned(input.newRoom) ||
+        input.newRoom.status !== 'Vacant'
+      ) {
         throw new Error('Select an available Vacant room to re-activate this resident.');
       }
       const newRoomRef = doc(db, 'rooms', input.newRoom.roomId);
       const freshNewRoom = await getDoc(newRoomRef);
-      if (!freshNewRoom.exists() || freshNewRoom.data()?.status !== 'Vacant') {
-        throw new Error(`Room "${input.newRoom.roomId}" is no longer Vacant.`);
+      const freshNewRoomData = freshNewRoom.data() as Room | undefined;
+      if (
+        !freshNewRoom.exists() ||
+        freshNewRoomData?.status !== 'Vacant' ||
+        freshNewRoomData?.isBlockedOff === true
+      ) {
+        throw new Error(
+          freshNewRoomData?.status === 'Blocked' || freshNewRoomData?.isBlockedOff
+            ? `Room "${input.newRoom.roomId}" is blocked off / decommissioned.`
+            : `Room "${input.newRoom.roomId}" is no longer Vacant.`
+        );
       }
 
       const nextMode = normalizeAssignableOccupancyMode(input.occupancyMode);
@@ -2299,12 +2569,17 @@ export async function updateStudentRecord(
 
     if (input.status !== 'Checked-Out') {
       if (input.newRoom && input.newRoom.roomId !== currentStudent.assignedRoomId) {
-        if (input.newRoom.status !== 'Vacant') {
-          throw new Error('Target room must be Vacant for a room assignment.');
+        if (isRoomDecommissioned(input.newRoom) || input.newRoom.status !== 'Vacant') {
+          throw new Error('Target room must be Vacant (and not blocked off) for a room assignment.');
         }
         const newRoomRef = doc(db, 'rooms', input.newRoom.roomId);
         const freshNewRoom = await getDoc(newRoomRef);
-        if (!freshNewRoom.exists() || freshNewRoom.data()?.status !== 'Vacant') {
+        const freshNewData = freshNewRoom.data() as Room | undefined;
+        if (
+          !freshNewRoom.exists() ||
+          freshNewData?.status !== 'Vacant' ||
+          freshNewData?.isBlockedOff === true
+        ) {
           throw new Error(`Room "${input.newRoom.roomId}" is no longer Vacant.`);
         }
 
@@ -2568,11 +2843,12 @@ export async function transferStudentRoom(
     throw new Error('Please choose a different Vacant bed to transfer this resident.');
   }
   if (
-    input.newRoom.status !== 'Vacant' &&
-    !(
-      input.newRoom.status === 'Reserved / Blocked' &&
-      input.newRoom.exclusiveResidentId === currentStudent.studentId
-    )
+    isRoomDecommissioned(input.newRoom) ||
+    (input.newRoom.status !== 'Vacant' &&
+      !(
+        input.newRoom.status === 'Reserved / Blocked' &&
+        input.newRoom.exclusiveResidentId === currentStudent.studentId
+      ))
   ) {
     throw new Error(`Target room "${input.newRoom.roomId}" is not Vacant.`);
   }
@@ -2611,11 +2887,16 @@ export async function transferStudentRoom(
 
   try {
     const freshNewRoom = await getDoc(newRoomRef);
-    const freshData = freshNewRoom.data();
+    const freshData = freshNewRoom.data() as Room | undefined;
     const isReclaimableOwnBlock =
       freshData?.status === 'Reserved / Blocked' &&
       freshData?.exclusiveResidentId === currentStudent.studentId;
-    if (!freshNewRoom.exists() || (freshData?.status !== 'Vacant' && !isReclaimableOwnBlock)) {
+    if (
+      !freshNewRoom.exists() ||
+      freshData?.isBlockedOff === true ||
+      freshData?.status === 'Blocked' ||
+      (freshData?.status !== 'Vacant' && !isReclaimableOwnBlock)
+    ) {
       throw new Error(`Room "${input.newRoom.roomId}" is no longer Vacant.`);
     }
 
@@ -2751,7 +3032,7 @@ export async function assignRoomToStudent(
   if (!DATE_REGEX.test(input.placementDate)) {
     throw new Error('Placement Start Date must be in YYYY-MM-DD format.');
   }
-  if (input.room.status !== 'Vacant') {
+  if (isRoomDecommissioned(input.room) || input.room.status !== 'Vacant') {
     throw new Error(`Room "${input.room.roomId}" is not currently Vacant.`);
   }
 
@@ -2778,7 +3059,12 @@ export async function assignRoomToStudent(
 
   try {
     const freshRoom = await getDoc(roomRef);
-    if (!freshRoom.exists() || freshRoom.data()?.status !== 'Vacant') {
+    const freshData = freshRoom.data() as Room | undefined;
+    if (
+      !freshRoom.exists() ||
+      freshData?.status !== 'Vacant' ||
+      freshData?.isBlockedOff === true
+    ) {
       throw new Error(`Room "${input.room.roomId}" is no longer Vacant.`);
     }
 
@@ -3064,14 +3350,23 @@ export async function saveStudentStayHistory(
           if (newRoomObj) {
             const newRoomRef = doc(db, 'rooms', newRoomObj.roomId);
             const freshSnap = await getDoc(newRoomRef);
-            const freshData = freshSnap.data();
+            const freshData = freshSnap.data() as Room | undefined;
             const isOwnReclaimable =
               freshData?.currentStudentId === currentStudent.studentId ||
               (freshData?.status === 'Reserved / Blocked' &&
                 freshData?.exclusiveResidentId === currentStudent.studentId);
-            if (freshSnap.exists() && freshData?.status !== 'Vacant' && !isOwnReclaimable) {
+            if (
+              freshSnap.exists() &&
+              (freshData?.isBlockedOff === true ||
+                freshData?.status === 'Blocked' ||
+                (freshData?.status !== 'Vacant' && !isOwnReclaimable))
+            ) {
               throw new Error(
-                `Room "${newRoomObj.roomId}" is currently ${freshData?.status}. Set an End Date if recording a past stay, or pick a Vacant bed.`
+                `Room "${newRoomObj.roomId}" is currently ${
+                  freshData?.isBlockedOff || freshData?.status === 'Blocked'
+                    ? 'Blocked Off / Decommissioned'
+                    : freshData?.status
+                }. Set an End Date if recording a past stay, or pick a Vacant bed.`
               );
             }
             if (freshSnap.exists()) {

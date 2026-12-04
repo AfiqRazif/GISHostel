@@ -6,7 +6,8 @@ export type RoomStatus =
   | 'Vacant'
   | 'Occupied'
   | 'Maintenance'
-  | 'Reserved / Blocked';
+  | 'Reserved / Blocked'
+  | 'Blocked';
 export type ResidentType = 'Student' | 'Lecturer / Staff' | 'Guest';
 export type OccupantType = 'Student' | 'Lecturer / Staff' | 'Event Guest';
 export type AssignableOccupancyMode =
@@ -68,6 +69,7 @@ export const ROOM_STATUSES: RoomStatus[] = [
   'Occupied',
   'Reserved / Blocked',
   'Maintenance',
+  'Blocked',
 ];
 
 export const RESIDENT_TYPES: ResidentType[] = [
@@ -220,6 +222,7 @@ export const FIELD_LIMITS = {
   amount: { min: 0, max: 50000 },
   email: { min: 3, max: 160 },
   statusNote: { min: 0, max: 160 },
+  blockedReason: { min: 0, max: 160 },
   rebateReason: { min: 0, max: 64 },
   upfrontFeeNotes: { min: 0, max: 240 },
   checkOutNotes: { min: 0, max: 240 },
@@ -237,10 +240,18 @@ export interface Room {
   currentStudentName: string | null;
   statusNote?: string | null;
   exclusiveResidentId?: string | null;
+  isBlockedOff?: boolean;
+  blockedReason?: string | null;
   availableFrom?: string | null;
   createdAt?: Timestamp | string | null;
   updatedBy: string;
   updatedAt: Timestamp | null;
+}
+
+export function isRoomDecommissioned(
+  room: Pick<Room, 'status' | 'isBlockedOff'> | null | undefined
+): boolean {
+  return Boolean(room && (room.status === 'Blocked' || room.isBlockedOff === true));
 }
 
 export interface StayHistorySegment {

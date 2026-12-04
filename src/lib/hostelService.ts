@@ -1590,7 +1590,8 @@ export async function updateStudentRecord(
       .slice(0, FIELD_LIMITS.checkOutNotes.max);
 
     if (
-      resolvedCheckOutReason === 'MIA' &&
+      (resolvedCheckOutReason === 'MIA' ||
+        resolvedCheckOutReason === 'Quit Studies') &&
       input.forfeitDepositForMia &&
       depositPaid > 0 &&
       depositDisposition === 'Held'
@@ -1598,7 +1599,7 @@ export async function updateStudentRecord(
       depositDisposition = 'Forfeited';
       depositDispositionDate = input.checkOutDate || getTodayISO();
       if (!depositDispositionNotes) {
-        depositDispositionNotes = 'Forfeited due to MIA / breach of stay';
+        depositDispositionNotes = `Forfeited due to ${resolvedCheckOutReason} / early departure breach of minimum stay`;
       }
     }
   }

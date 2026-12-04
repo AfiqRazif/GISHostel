@@ -1161,7 +1161,8 @@ export function StudentsTab({
           checkOutNotes: editStatus === 'Checked-Out' ? editCheckOutNotes : '',
           forfeitDepositForMia:
             editStatus === 'Checked-Out' &&
-            editCheckOutReason === 'MIA' &&
+            (editCheckOutReason === 'MIA' ||
+              editCheckOutReason === 'Quit Studies') &&
             editForfeitDepositForMia,
           expectedDeposit: Number(editExpectedDeposit) || 0,
           depositPaid: Number(editDepositPaid) || 0,
@@ -3561,7 +3562,10 @@ export function StudentsTab({
                           onChange={(e) => {
                             const nextReason = e.target.value as CheckOutReason | '';
                             setEditCheckOutReason(nextReason);
-                            if (nextReason !== 'MIA') {
+                            if (
+                              nextReason !== 'MIA' &&
+                              nextReason !== 'Quit Studies'
+                            ) {
                               setEditForfeitDepositForMia(false);
                             }
                           }}
@@ -3591,7 +3595,8 @@ export function StudentsTab({
                       />
                     </div>
 
-                    {editCheckOutReason === 'MIA' &&
+                    {(editCheckOutReason === 'MIA' ||
+                      editCheckOutReason === 'Quit Studies') &&
                       (Number(editDepositPaid) > 0 || editingStudent.depositPaid > 0) &&
                       editDepositDisposition === 'Held' && (
                         <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900 cursor-pointer">
@@ -3610,8 +3615,8 @@ export function StudentsTab({
                                 Number(editDepositPaid) || editingStudent.depositPaid
                               )}
                             </strong>
-                            ) as <strong>Forfeited (Usable by GIS)</strong> due to MIA
-                            / breach of stay
+                            ) as <strong>Forfeited (Usable by GIS)</strong> due to
+                            early departure / breach of minimum stay
                           </span>
                         </label>
                       )}

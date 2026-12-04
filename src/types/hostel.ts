@@ -26,6 +26,7 @@ export type StudentStatus = 'Active' | 'Checked-Out' | 'Suspended';
 export type CheckOutReason =
   | 'Active - Moving Out'
   | 'Ended Studies'
+  | 'Quit Studies'
   | 'MIA'
   | 'Other';
 export type DepositDisposition = 'Held' | 'Refunded' | 'Forfeited';
@@ -115,6 +116,11 @@ export const CHECK_OUT_REASONS: Array<{
     value: 'Ended Studies',
     label: 'Ended Studies / Completed Programme',
     shortLabel: 'Ended Studies',
+  },
+  {
+    value: 'Quit Studies',
+    label: 'Quit Studies / Official Withdrawal',
+    shortLabel: 'Quit Studies',
   },
   {
     value: 'MIA',
@@ -449,6 +455,7 @@ export function resolveCheckOutReason(
   if (
     reason === 'Active - Moving Out' ||
     reason === 'Ended Studies' ||
+    reason === 'Quit Studies' ||
     reason === 'MIA' ||
     reason === 'Other'
   ) {
@@ -475,6 +482,8 @@ export function getCheckOutReasonBadgeStyle(
   switch (resolved) {
     case 'MIA':
       return 'bg-red-50 text-red-800 border-red-200';
+    case 'Quit Studies':
+      return 'bg-orange-50 text-orange-800 border-orange-200';
     case 'Active - Moving Out':
       return 'bg-blue-50 text-blue-900 border-blue-200';
     case 'Ended Studies':

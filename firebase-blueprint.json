@@ -175,7 +175,7 @@
         },
         "checkOutReason": {
           "type": "string",
-          "enum": ["Active - Moving Out", "Ended Studies", "MIA", "Other"],
+          "enum": ["Active - Moving Out", "Ended Studies", "Quit Studies", "MIA", "Other"],
           "maxLength": 32,
           "description": "Structured check-out departure reason"
         },

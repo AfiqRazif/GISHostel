@@ -4205,7 +4205,26 @@ export function ReportsTab({
 
                     return (
                       <>
-                        {renderCategoryRow(defaulterBreakdown.activeRow)}
+                        <tr className="bg-slate-100/90 border-b border-slate-300 font-bold text-slate-900 print:bg-slate-100">
+                          <td className="px-4 py-2 print:px-2 print:py-1">
+                            <span className="inline-flex items-center gap-2">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${dotColorMap[defaulterBreakdown.activeRow.tone]}`}
+                                aria-hidden="true"
+                              />
+                              <span>{defaulterBreakdown.activeRow.label}</span>
+                            </span>
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums print:px-2 print:py-1">
+                            {defaulterBreakdown.activeRow.count}
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
+                            {formatRM(defaulterBreakdown.activeRow.arrears)}
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
+                            {defaulterBreakdown.activeRow.sharePct.toFixed(1)}%
+                          </td>
+                        </tr>
                         {defaulterBreakdown.checkedOutRows.map(renderCategoryRow)}
                         <tr className="bg-slate-100/90 border-t border-slate-300 font-bold text-slate-900 print:bg-slate-100">
                           <td className="px-4 py-2 print:px-2 print:py-1">

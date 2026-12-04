@@ -2697,6 +2697,143 @@ export async function updateStudentUpfrontFees(
   }
 }
 
+export type DepositRefundPolicyStatus =
+  | 'Eligible (12+ Months Stay)'
+  | 'Eligible (Ended Studies)'
+  | 'Special Case (Top Management Approval)'
+  | 'Ineligible (MIA / Early Departure)';
+
+export interface DepositRefundEligibilityResult {
+  stayMonths: number;
+  stayDays: number;
+  stayDurationLabel: string;
+  policyStatus: DepositRefundPolicyStatus;
+  isAutoEligible: boolean;
+}
+
+export function evaluateDepositRefundEligibility(
+  student: Student
+): DepositRefundEligibilityResult {
+  const startRaw = (student.checkInDate || '').trim();
+  const endRaw = (student.checkOutDate || getTodayISO()).trim();
+
+  let stayDays = 0;
+  let stayMonths = 0;
+
+  if (DATE_REGEX.test(startRaw) && DATE_REGEX.test(endRaw) && endRaw >= startRaw) {
+    const [sY, sM, sD] = startRaw.split('-').map(Number);
+    const [eY, eM, eD] = endRaw.split('-').map(Number);
+
+    const startUtc = Date.UTC(sY, sM - 1, sD);
+    const endUtc = Date.UTC(eY, eM - 1, eD);
+    stayDays = Math.max(0, Math.round((endUtc - startUtc) / 86400000));
+
+    const wholeMonths = Math.max(
+      0,
+      (eY - sY) * 12 + (eM - sM) - (eD < sD ? 1 : 0)
+    );
+    const targetMonthIndex = sM - 1 + wholeMonths;
+    const targetYear = sY + Math.floor(targetMonthIndex / 12);
+    const normalizedMonth = ((targetMonthIndex % 12) + 12) % 12;
+    const daysInAnchorMonth = new Date(
+      Date.UTC(targetYear, normalizedMonth + 1, 0)
+    ).getUTCDate();
+    const anchorDay = Math.min(sD, daysInAnchorMonth);
+    const anchorUtc = Date.UTC(targetYear, normalizedMonth, anchorDay);
+    const remDays = Math.max(0, Math.round((endUtc - anchorUtc) / 86400000));
+
+    const rawMonths = wholeMonths + remDays / 30.4375;
+    const rounded = Math.round(rawMonths * 10) / 10;
+    stayMonths =
+      wholeMonths < 12 ? Math.min(11.9, rounded) : Math.max(12, rounded);
+  }
+
+  const stayDurationLabel = `${stayMonths.toFixed(1)} months`;
+  const reason = resolveCheckOutReason(student.checkOutReason);
+
+  if (stayMonths >= 12) {
+    return {
+      stayMonths,
+      stayDays,
+      stayDurationLabel,
+      policyStatus: 'Eligible (12+ Months Stay)',
+      isAutoEligible: true,
+    };
+  }
+
+  if (reason === 'Ended Studies') {
+    return {
+      stayMonths,
+      stayDays,
+      stayDurationLabel,
+      policyStatus: 'Eligible (Ended Studies)',
+      isAutoEligible: true,
+    };
+  }
+
+  if (reason === 'MIA') {
+    return {
+      stayMonths,
+      stayDays,
+      stayDurationLabel,
+      policyStatus: 'Ineligible (MIA / Early Departure)',
+      isAutoEligible: false,
+    };
+  }
+
+  return {
+    stayMonths,
+    stayDays,
+    stayDurationLabel,
+    policyStatus: 'Special Case (Top Management Approval)',
+    isAutoEligible: false,
+  };
+}
+
+export async function updateCheckedOutDepositDisposition(
+  studentId: string,
+  input: {
+    depositDisposition: DepositDisposition;
+    depositDispositionDate: string;
+    depositDispositionNotes: string;
+  },
+  staffEmail: string
+): Promise<void> {
+  const cleanId = studentId.trim();
+  if (!cleanId) {
+    throw new Error('Student ID is required.');
+  }
+  const email = assertStaffEmail(staffEmail);
+  const path = `students/${cleanId}`;
+
+  const nextDisposition = resolveDepositDisposition(input.depositDisposition);
+  const nextDate =
+    nextDisposition === 'Held'
+      ? ''
+      : (input.depositDispositionDate || '').trim().slice(0, 10);
+  if (nextDisposition !== 'Held' && !DATE_REGEX.test(nextDate)) {
+    throw new Error('Decision date must be in YYYY-MM-DD format.');
+  }
+  const nextNotes =
+    nextDisposition === 'Held'
+      ? ''
+      : (input.depositDispositionNotes || '')
+          .trim()
+          .slice(0, FIELD_LIMITS.upfrontFeeNotes.max);
+
+  try {
+    await updateDoc(doc(db, 'students', cleanId), {
+      depositDisposition: nextDisposition,
+      depositDispositionDate: nextDate,
+      depositDispositionNotes: nextNotes,
+      updatedBy: email,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function syncStudentUpfrontFeeTotals(
   studentId: string,
   staffEmail: string,

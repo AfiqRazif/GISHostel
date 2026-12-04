@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   BedDouble,
   Building2,
@@ -18,6 +19,7 @@ import {
   Printer,
   RotateCcw,
   Search,
+  ShieldCheck,
   Trash2,
   UserPlus,
   X,
@@ -31,6 +33,7 @@ import {
   CheckOutReason,
   DepositDisposition,
   enumerateMonthsISO,
+  FIELD_LIMITS,
   formatRM,
   formatTimestamp,
   getCheckOutReasonBadgeStyle,
@@ -79,12 +82,15 @@ import {
   batchCreatePastPayments,
   createPayment,
   deletePayment,
+  DepositRefundPolicyStatus,
+  evaluateDepositRefundEligibility,
   formatMonthShortLabel,
   getStudentMonthlyLedger,
   getUnitAvailabilityForRoom,
   registerStudent,
   saveStudentStayHistory,
   transferStudentRoom,
+  updateCheckedOutDepositDisposition,
   updatePayment,
   updateStudentRecord,
   updateStudentUpfrontFees,
@@ -131,6 +137,7 @@ interface StudentsTabProps {
   staffEmail: string;
   staffRole: StaffRole;
   loading: boolean;
+  openDepositClearanceNonce?: number;
 }
 
 export function StudentsTab({
@@ -141,9 +148,18 @@ export function StudentsTab({
   staffEmail,
   staffRole,
   loading,
+  openDepositClearanceNonce,
 }: StudentsTabProps) {
   const isMasterAdmin = staffRole === 'Master Admin';
   const isViewer = staffRole === 'Viewer';
+  const [activeSubView, setActiveSubView] = useState<'all' | 'deposit-clearance'>('all');
+  const [clearanceStatusFilter, setClearanceStatusFilter] = useState<
+    'Pending' | 'Refunded' | 'Forfeited' | 'All'
+  >('Pending');
+  const [clearanceSearchQuery, setClearanceSearchQuery] = useState('');
+  const [clearanceLocationFilter, setClearanceLocationFilter] = useState<
+    'All' | ResidentHostelLocation
+  >('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [locationFilter, setLocationFilter] = useState<'All' | ResidentHostelLocation>('All');
   const [occupantTypeFilter, setOccupantTypeFilter] = useState<'All' | OccupantType>('All');
@@ -325,9 +341,30 @@ export function StudentsTab({
   const [previewDemandNotice, setPreviewDemandNotice] = useState(false);
   const [showFullPaymentHistory, setShowFullPaymentHistory] = useState(false);
 
+  // Checked-Out Deposit Clearance Decision Modal state
+  const [clearanceDecisionModal, setClearanceDecisionModal] = useState<{
+    mode: 'refund' | 'forfeit';
+    student: Student;
+    depositAmount: number;
+    outstandingRent: number;
+    policyStatus: DepositRefundPolicyStatus;
+    stayDurationLabel: string;
+    isAutoEligible: boolean;
+  } | null>(null);
+  const [clearanceDecisionDate, setClearanceDecisionDate] = useState(getTodayISO());
+  const [clearanceRefNo, setClearanceRefNo] = useState('');
+  const [clearanceNote, setClearanceNote] = useState('');
+
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (openDepositClearanceNonce && openDepositClearanceNonce > 0) {
+      setActiveSubView('deposit-clearance');
+      setClearanceStatusFilter('Pending');
+    }
+  }, [openDepositClearanceNonce]);
 
   const allRoomsSorted = useMemo(() => {
     return [...rooms].sort((a, b) => a.roomId.localeCompare(b.roomId));
@@ -680,6 +717,106 @@ export function StudentsTab({
     }, 0);
   }, [filteredStudents, billingByStudentId]);
 
+  const depositClearanceRecords = useMemo(() => {
+    return students
+      .filter((s) => s.status === 'Checked-Out')
+      .map((student) => {
+        const billing =
+          billingByStudentId.get(student.studentId) ||
+          calculateStudentBilling(student, payments);
+        const eligibility = evaluateDepositRefundEligibility(student);
+        return { student, billing, eligibility };
+      })
+      .filter(({ billing }) => billing.depositPaid > 0.009)
+      .sort((a, b) => {
+        const dateA = a.student.checkOutDate || '';
+        const dateB = b.student.checkOutDate || '';
+        const cmp = dateB.localeCompare(dateA);
+        if (cmp !== 0) return cmp;
+        return a.student.fullName.localeCompare(b.student.fullName);
+      });
+  }, [students, billingByStudentId, payments]);
+
+  const pendingClearanceRecords = useMemo(() => {
+    return depositClearanceRecords.filter(
+      ({ billing }) => billing.depositDisposition === 'Held'
+    );
+  }, [depositClearanceRecords]);
+
+  const clearanceSummary = useMemo(() => {
+    let pendingTotalRM = 0;
+    let eligibleCount = 0;
+    let eligibleTotalRM = 0;
+    let reviewCount = 0;
+    let reviewTotalRM = 0;
+
+    for (const row of pendingClearanceRecords) {
+      const amt = row.billing.depositPaid;
+      pendingTotalRM += amt;
+      if (row.eligibility.isAutoEligible) {
+        eligibleCount += 1;
+        eligibleTotalRM += amt;
+      } else {
+        reviewCount += 1;
+        reviewTotalRM += amt;
+      }
+    }
+
+    const refundedCount = depositClearanceRecords.filter(
+      ({ billing }) => billing.depositDisposition === 'Refunded'
+    ).length;
+    const forfeitedCount = depositClearanceRecords.filter(
+      ({ billing }) => billing.depositDisposition === 'Forfeited'
+    ).length;
+
+    return {
+      pendingCount: pendingClearanceRecords.length,
+      pendingTotalRM: Math.round(pendingTotalRM * 100) / 100,
+      eligibleCount,
+      eligibleTotalRM: Math.round(eligibleTotalRM * 100) / 100,
+      reviewCount,
+      reviewTotalRM: Math.round(reviewTotalRM * 100) / 100,
+      refundedCount,
+      forfeitedCount,
+      totalHistoryCount: depositClearanceRecords.length,
+    };
+  }, [pendingClearanceRecords, depositClearanceRecords]);
+
+  const filteredClearanceRecords = useMemo(() => {
+    const q = clearanceSearchQuery.trim().toLowerCase();
+    return depositClearanceRecords
+      .filter(({ billing }) => {
+        if (clearanceStatusFilter === 'Pending') {
+          return billing.depositDisposition === 'Held';
+        }
+        if (clearanceStatusFilter === 'Refunded') {
+          return billing.depositDisposition === 'Refunded';
+        }
+        if (clearanceStatusFilter === 'Forfeited') {
+          return billing.depositDisposition === 'Forfeited';
+        }
+        return true;
+      })
+      .filter(({ student }) =>
+        clearanceLocationFilter === 'All'
+          ? true
+          : student.hostelLocation === clearanceLocationFilter
+      )
+      .filter(({ student }) => {
+        if (!q) return true;
+        return (
+          student.fullName.toLowerCase().includes(q) ||
+          student.studentId.toLowerCase().includes(q) ||
+          (student.assignedRoomId || '').toLowerCase().includes(q)
+        );
+      });
+  }, [
+    depositClearanceRecords,
+    clearanceStatusFilter,
+    clearanceLocationFilter,
+    clearanceSearchQuery,
+  ]);
+
   const topScrollRef = useRef<HTMLDivElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const tableElRef = useRef<HTMLTableElement | null>(null);
@@ -711,7 +848,7 @@ export function StudentsTab({
     observer.observe(scrollEl);
     observer.observe(tableEl);
     return () => observer.disconnect();
-  }, [filteredStudents.length, loading]);
+  }, [filteredStudents.length, loading, activeSubView]);
 
   const handleTopScroll = () => {
     if (syncingScrollRef.current === 'table') {
@@ -2090,6 +2227,149 @@ export function StudentsTab({
     }
   };
 
+  const openClearanceDecisionModal = (
+    row: (typeof depositClearanceRecords)[number],
+    mode: 'refund' | 'forfeit'
+  ) => {
+    setFormError(null);
+    const reason = resolveCheckOutReason(row.student.checkOutReason);
+    let defaultNote = '';
+    if (mode === 'refund') {
+      if (row.billing.depositDisposition === 'Refunded' && row.billing.depositDispositionNotes) {
+        defaultNote = row.billing.depositDispositionNotes;
+      } else if (row.eligibility.isAutoEligible) {
+        defaultNote =
+          row.eligibility.policyStatus === 'Eligible (12+ Months Stay)'
+            ? `Policy-eligible refund (${row.eligibility.stayDurationLabel} stay)`
+            : 'Policy-eligible refund (Ended Studies)';
+      } else {
+        defaultNote = '';
+      }
+    } else {
+      if (row.billing.depositDisposition === 'Forfeited' && row.billing.depositDispositionNotes) {
+        defaultNote = row.billing.depositDispositionNotes;
+      } else if (reason === 'MIA') {
+        defaultNote = 'MIA — Unofficial departure (forfeited to GIS Fund)';
+      } else if (reason === 'Quit Studies') {
+        defaultNote = 'Quit studies before 12 months (forfeited to GIS Fund)';
+      } else if (row.eligibility.stayMonths < 12) {
+        defaultNote = `Did not complete 12-month minimum stay (${row.eligibility.stayDurationLabel})`;
+      } else {
+        defaultNote = 'Forfeited to GIS Fund (management decision)';
+      }
+    }
+
+    setClearanceDecisionDate(
+      row.billing.depositDispositionDate ||
+        row.student.checkOutDate ||
+        getTodayISO()
+    );
+    setClearanceRefNo('');
+    setClearanceNote(defaultNote);
+    setClearanceDecisionModal({
+      mode,
+      student: row.student,
+      depositAmount: row.billing.depositPaid,
+      outstandingRent: row.billing.outstandingBalance,
+      policyStatus: row.eligibility.policyStatus,
+      stayDurationLabel: row.eligibility.stayDurationLabel,
+      isAutoEligible: row.eligibility.isAutoEligible,
+    });
+  };
+
+  const handleConfirmClearanceDecision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clearanceDecisionModal || isViewer) return;
+
+    const cleanDate = clearanceDecisionDate.trim();
+    if (!cleanDate) {
+      setFormError('Please select a decision date.');
+      return;
+    }
+
+    const trimmedRef = clearanceRefNo.trim();
+    const trimmedNote = clearanceNote.trim();
+    if (
+      clearanceDecisionModal.mode === 'refund' &&
+      !clearanceDecisionModal.isAutoEligible &&
+      !trimmedRef &&
+      !trimmedNote
+    ) {
+      setFormError(
+        'Top Management approver name or approval reference is required for Special Case / MIA refunds.'
+      );
+      return;
+    }
+
+    const combinedNotes =
+      trimmedRef && trimmedNote
+        ? `Ref: ${trimmedRef} — ${trimmedNote}`
+        : trimmedRef
+          ? `Ref: ${trimmedRef}`
+          : trimmedNote;
+
+    setSubmitting(true);
+    setFormError(null);
+    try {
+      await updateCheckedOutDepositDisposition(
+        clearanceDecisionModal.student.studentId,
+        {
+          depositDisposition:
+            clearanceDecisionModal.mode === 'refund' ? 'Refunded' : 'Forfeited',
+          depositDispositionDate: cleanDate,
+          depositDispositionNotes: combinedNotes,
+        },
+        staffEmail
+      );
+      const targetName = clearanceDecisionModal.student.fullName;
+      const targetAmount = formatRM(clearanceDecisionModal.depositAmount);
+      const actionLabel =
+        clearanceDecisionModal.mode === 'refund'
+          ? 'approved for refund'
+          : 'marked forfeited to GIS Fund';
+      setClearanceDecisionModal(null);
+      setFeedbackBanner(
+        `Deposit of ${targetAmount} for ${targetName} ${actionLabel} (${cleanDate}).`
+      );
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to update deposit disposition.'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResetClearanceToHeld = async (student: Student) => {
+    if (isViewer) return;
+    setSubmitting(true);
+    setFormError(null);
+    try {
+      await updateCheckedOutDepositDisposition(
+        student.studentId,
+        {
+          depositDisposition: 'Held',
+          depositDispositionDate: '',
+          depositDispositionNotes: '',
+        },
+        staffEmail
+      );
+      setFeedbackBanner(
+        `Returned deposit decision for ${student.fullName} to Pending Review (Held).`
+      );
+    } catch (err) {
+      setFeedbackBanner(
+        err instanceof Error
+          ? err.message
+          : 'Failed to reset deposit disposition.'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div className={statementStudent ? 'print:hidden space-y-5' : 'space-y-5'}>
@@ -2107,6 +2387,67 @@ export function StudentsTab({
         </div>
       )}
 
+      {/* Sub-View Switcher: All Residents vs Deposit Clearance Queue */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1.5 bg-white border border-slate-200 rounded-xl p-1">
+          <button
+            type="button"
+            onClick={() => setActiveSubView('all')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+              activeSubView === 'all'
+                ? 'bg-blue-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            <span>All Residents</span>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums ${
+                activeSubView === 'all'
+                  ? 'bg-blue-800 text-blue-100'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {students.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubView('deposit-clearance')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+              activeSubView === 'deposit-clearance'
+                ? 'bg-blue-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Deposit Clearance Queue</span>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold tabular-nums ${
+                clearanceSummary.pendingCount > 0
+                  ? activeSubView === 'deposit-clearance'
+                    ? 'bg-amber-400 text-amber-950'
+                    : 'bg-amber-100 text-amber-900 border border-amber-200'
+                  : activeSubView === 'deposit-clearance'
+                    ? 'bg-blue-800 text-blue-100'
+                    : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {clearanceSummary.pendingCount} Pending
+            </span>
+          </button>
+        </div>
+
+        {activeSubView === 'deposit-clearance' && (
+          <p className="text-xs text-slate-500">
+            Policy rule: deposits are auto-eligible for refund upon{' '}
+            <strong className="text-slate-700">12+ months stay</strong> or{' '}
+            <strong className="text-slate-700">Ended Studies</strong>.
+          </p>
+        )}
+      </div>
+
+      {activeSubView === 'all' ? (
+        <>
       {/* Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
@@ -2654,6 +2995,400 @@ export function StudentsTab({
           </>
         )}
       </div>
+        </>
+      ) : (
+        /* Checked-Out Deposit Clearance Queue */
+        <div className="space-y-5">
+          {/* 3 Summary Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+                <span>Pending Deposit Decisions</span>
+                <ShieldCheck className="w-4 h-4 text-amber-600" />
+              </div>
+              <p className="font-display text-2xl font-bold text-slate-900 mt-2 font-mono tabular-nums">
+                {clearanceSummary.pendingCount}{' '}
+                <span className="text-sm font-semibold text-slate-500 font-sans">
+                  {clearanceSummary.pendingCount === 1 ? 'resident' : 'residents'}
+                </span>
+              </p>
+              <p className="text-xs text-slate-600 mt-1 font-mono tabular-nums">
+                {formatRM(clearanceSummary.pendingTotalRM)} held across checked-out stays
+              </p>
+            </div>
+
+            <div className="bg-white border border-emerald-200 rounded-xl p-4">
+              <div className="flex items-center justify-between text-xs font-medium text-emerald-800">
+                <span>Policy-Eligible for Refund</span>
+                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              </div>
+              <p className="font-display text-2xl font-bold text-emerald-700 mt-2 font-mono tabular-nums">
+                {formatRM(clearanceSummary.eligibleTotalRM)}
+              </p>
+              <p className="text-xs text-emerald-700/80 mt-1 tabular-nums">
+                {clearanceSummary.eligibleCount}{' '}
+                {clearanceSummary.eligibleCount === 1 ? 'resident' : 'residents'} · 12+ months stay or Ended Studies
+              </p>
+            </div>
+
+            <div className="bg-white border border-amber-200 rounded-xl p-4">
+              <div className="flex items-center justify-between text-xs font-medium text-amber-900">
+                <span>Pending Top Management / Forfeiture Review</span>
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+              </div>
+              <p className="font-display text-2xl font-bold text-amber-700 mt-2 font-mono tabular-nums">
+                {formatRM(clearanceSummary.reviewTotalRM)}
+              </p>
+              <p className="text-xs text-amber-800/80 mt-1 tabular-nums">
+                {clearanceSummary.reviewCount}{' '}
+                {clearanceSummary.reviewCount === 1 ? 'resident' : 'residents'} · &lt; 12 months, Quit Studies, Moving Out, or MIA
+              </p>
+            </div>
+          </div>
+
+          {/* Queue Filter & History Toolbar */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  {
+                    key: 'Pending',
+                    label: `Pending (${clearanceSummary.pendingCount})`,
+                  },
+                  {
+                    key: 'Refunded',
+                    label: `Refunded (${clearanceSummary.refundedCount})`,
+                  },
+                  {
+                    key: 'Forfeited',
+                    label: `Forfeited (${clearanceSummary.forfeitedCount})`,
+                  },
+                  {
+                    key: 'All',
+                    label: `All History (${clearanceSummary.totalHistoryCount})`,
+                  },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setClearanceStatusFilter(tab.key)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                    clearanceStatusFilter === tab.key
+                      ? 'bg-blue-900 text-white border-blue-900'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative w-full sm:w-56">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={clearanceSearchQuery}
+                  onChange={(e) => setClearanceSearchQuery(e.target.value)}
+                  placeholder="Search Name, ID, Unit..."
+                  className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-900"
+                />
+              </div>
+              <select
+                value={clearanceLocationFilter}
+                onChange={(e) =>
+                  setClearanceLocationFilter(
+                    e.target.value as 'All' | ResidentHostelLocation
+                  )
+                }
+                aria-label="Filter deposit clearance by hostel location"
+                className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+              >
+                <option value="All">All Locations</option>
+                {HOSTEL_LOCATIONS.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {loc}
+                  </option>
+                ))}
+                <option value="Unassigned">Unassigned</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Deposit Clearance Action Table */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            {loading ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                Loading deposit clearance queue...
+              </div>
+            ) : filteredClearanceRecords.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <p className="text-sm font-medium text-slate-900">
+                  {clearanceStatusFilter === 'Pending'
+                    ? 'No checked-out residents have unresolved deposits pending review.'
+                    : 'No checked-out deposit records match the selected filter.'}
+                </p>
+                <p className="text-xs text-slate-500">
+                  {clearanceStatusFilter === 'Pending'
+                    ? 'Switch to Refunded, Forfeited, or All History above to review past deposit clearance decisions.'
+                    : 'Try clearing the search query or switching the status filter.'}
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-[72vh] overflow-y-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200">
+                    <tr className="text-xs font-semibold text-slate-600">
+                      <th className="py-3 px-4 min-w-[200px]">
+                        Student Name &amp; ID
+                      </th>
+                      <th className="py-3 px-4 min-w-[150px] whitespace-nowrap">
+                        Last Unit / Hostel
+                      </th>
+                      <th className="py-3 px-4 min-w-[185px] whitespace-nowrap">
+                        Stay Period &amp; Duration
+                      </th>
+                      <th className="py-3 px-4 min-w-[150px] whitespace-nowrap">
+                        Check-Out Reason
+                      </th>
+                      <th className="py-3 px-4 min-w-[195px] whitespace-nowrap">
+                        Policy Eligibility
+                      </th>
+                      <th className="py-3 px-4 text-right min-w-[165px] whitespace-nowrap">
+                        Deposit Held (RM)
+                      </th>
+                      <th className="py-3 px-4 text-right min-w-[250px] whitespace-nowrap">
+                        Actions
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {filteredClearanceRecords.map((row) => {
+                      const { student, billing, eligibility } = row;
+                      const reason = resolveCheckOutReason(student.checkOutReason);
+                      const policyBadge =
+                        eligibility.policyStatus === 'Eligible (12+ Months Stay)'
+                          ? {
+                              label: 'Eligible: 12+ Months',
+                              cls: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+                            }
+                          : eligibility.policyStatus === 'Eligible (Ended Studies)'
+                            ? {
+                                label: 'Eligible: Ended Studies',
+                                cls: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+                              }
+                            : eligibility.policyStatus ===
+                                'Ineligible (MIA / Early Departure)'
+                              ? {
+                                  label: 'MIA / Breach',
+                                  cls: 'bg-red-50 text-red-800 border-red-200',
+                                }
+                              : {
+                                  label: 'Special Case: Top Management Decision',
+                                  cls: 'bg-amber-50 text-amber-900 border-amber-200',
+                                };
+
+                      return (
+                        <tr
+                          key={student.studentId}
+                          className="hover:bg-slate-50/70 align-top"
+                        >
+                          <td className="py-3 px-4">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingStmtUpfront(false);
+                                setStmtLedgerTypeFilter('All');
+                                setWhatsAppCopied(false);
+                                setPreviewDemandNotice(false);
+                                setShowFullPaymentHistory(false);
+                                setStatementStudent(student);
+                              }}
+                              className="text-left group/name cursor-pointer"
+                            >
+                              <p className="font-semibold text-slate-900 group-hover/name:text-blue-900 group-hover/name:underline">
+                                {student.fullName}
+                              </p>
+                              <p className="text-xs font-mono text-slate-500">
+                                {student.studentId}
+                              </p>
+                            </button>
+                          </td>
+                          <td className="py-3 px-4">
+                            <p className="font-mono text-xs font-semibold text-slate-800">
+                              {student.assignedRoomId || 'Unassigned'}
+                            </p>
+                            <p className="text-xs text-slate-500">
+                              {student.hostelLocation}
+                            </p>
+                          </td>
+                          <td className="py-3 px-4 text-xs tabular-nums">
+                            <p className="font-mono text-slate-800 whitespace-nowrap">
+                              {student.checkInDate || '—'} &rarr;{' '}
+                              {student.checkOutDate || '—'}
+                            </p>
+                            <p className="text-slate-500 font-medium mt-0.5">
+                              {eligibility.stayDurationLabel}{' '}
+                              <span className="text-slate-400">
+                                ({eligibility.stayDays} days)
+                              </span>
+                            </p>
+                          </td>
+                          <td className="py-3 px-4">
+                            {reason ? (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 text-[11px] font-semibold border rounded-md whitespace-nowrap ${getCheckOutReasonBadgeStyle(
+                                  reason
+                                )}`}
+                              >
+                                {getCheckOutReasonShortLabel(reason)}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-slate-400 italic">
+                                Not specified
+                              </span>
+                            )}
+                            {student.checkOutNotes && (
+                              <p
+                                className="text-[11px] text-slate-500 mt-1 max-w-[180px] truncate"
+                                title={student.checkOutNotes}
+                              >
+                                {student.checkOutNotes}
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 text-[11px] font-semibold border rounded-md whitespace-nowrap ${policyBadge.cls}`}
+                            >
+                              {policyBadge.label}
+                            </span>
+                            {billing.depositDisposition !== 'Held' && (
+                              <div className="mt-1.5 space-y-0.5">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 text-[10px] font-semibold border rounded ${
+                                    billing.depositDisposition === 'Refunded'
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : 'bg-purple-50 text-purple-900 border-purple-200'
+                                  }`}
+                                >
+                                  {billing.depositDisposition === 'Refunded'
+                                    ? `Refunded (${billing.depositDispositionDate || '—'})`
+                                    : `Forfeited to GIS (${billing.depositDispositionDate || '—'})`}
+                                </span>
+                                {billing.depositDispositionNotes && (
+                                  <p
+                                    className="text-[11px] text-slate-500 max-w-[210px] truncate"
+                                    title={billing.depositDispositionNotes}
+                                  >
+                                    {billing.depositDispositionNotes}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <p className="font-mono font-bold text-slate-900 tabular-nums">
+                              {formatRM(billing.depositPaid)}
+                            </p>
+                            {billing.outstandingBalance > 0.009 && (
+                              <p
+                                className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-semibold text-red-700 font-mono tabular-nums"
+                                title="This resident still has unpaid monthly rent arrears"
+                              >
+                                Rent Due: {formatRM(billing.outstandingBalance)}
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {!isViewer &&
+                                billing.depositDisposition === 'Held' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={submitting}
+                                      onClick={() =>
+                                        openClearanceDecisionModal(row, 'refund')
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md cursor-pointer"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      <span>Approve &amp; Refund</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={submitting}
+                                      onClick={() =>
+                                        openClearanceDecisionModal(row, 'forfeit')
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-purple-900 bg-purple-50 border border-purple-200 hover:bg-purple-100 disabled:opacity-50 rounded-md cursor-pointer"
+                                    >
+                                      <span>Mark Forfeited (GIS Fund)</span>
+                                    </button>
+                                  </>
+                                )}
+                              {!isViewer &&
+                                billing.depositDisposition !== 'Held' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={submitting}
+                                      onClick={() =>
+                                        openClearanceDecisionModal(
+                                          row,
+                                          billing.depositDisposition === 'Refunded'
+                                            ? 'refund'
+                                            : 'forfeit'
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                      <span>Update Note</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={submitting}
+                                      onClick={() =>
+                                        void handleResetClearanceToHeld(student)
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md cursor-pointer"
+                                      title="Return decision to Pending Review (Held)"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                      <span>Reset</span>
+                                    </button>
+                                  </>
+                                )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingStmtUpfront(false);
+                                  setStmtLedgerTypeFilter('All');
+                                  setWhatsAppCopied(false);
+                                  setPreviewDemandNotice(false);
+                                  setShowFullPaymentHistory(false);
+                                  setStatementStudent(student);
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+                              >
+                                <FileText className="w-3 h-3" />
+                                <span>Statement</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Register New Resident Modal */}
       {showRegisterModal && (
@@ -7673,6 +8408,177 @@ export function StudentsTab({
             </div>
           </div>
         )}
+
+      {/* Checked-Out Deposit Clearance Decision Modal */}
+      {clearanceDecisionModal && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-2 sm:p-4 print:hidden">
+          <form
+            onSubmit={handleConfirmClearanceDecision}
+            className="w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-xl border border-slate-200"
+          >
+            <div className="shrink-0 px-4 sm:px-6 py-4 border-b border-slate-100 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-slate-900">
+                  {clearanceDecisionModal.mode === 'refund'
+                    ? 'Approve & Refund Security Deposit'
+                    : 'Mark Deposit Forfeited (GIS Fund)'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {clearanceDecisionModal.student.fullName} (
+                  {clearanceDecisionModal.student.studentId}) ·{' '}
+                  {clearanceDecisionModal.stayDurationLabel}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setClearanceDecisionModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+                aria-label="Close deposit decision modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto min-h-0 p-4 sm:p-6 space-y-4">
+              <div className="grid grid-cols-2 gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+                <div>
+                  <span className="text-slate-500 block">Deposit Held</span>
+                  <span className="font-mono font-bold text-base text-slate-900">
+                    {formatRM(clearanceDecisionModal.depositAmount)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Policy Evaluation</span>
+                  <span className="font-semibold text-slate-900">
+                    {clearanceDecisionModal.policyStatus}
+                  </span>
+                </div>
+              </div>
+
+              {clearanceDecisionModal.mode === 'refund' &&
+                clearanceDecisionModal.outstandingRent > 0.009 && (
+                  <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                    <div>
+                      <strong>Unpaid Rent Warning:</strong> This resident still
+                      owes{' '}
+                      <strong className="font-mono">
+                        {formatRM(clearanceDecisionModal.outstandingRent)}
+                      </strong>{' '}
+                      in monthly rent arrears. Verify offset or settlement
+                      before releasing the refund.
+                    </div>
+                  </div>
+                )}
+
+              {clearanceDecisionModal.mode === 'refund' &&
+                !clearanceDecisionModal.isAutoEligible && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <strong>Top Management Approval Required:</strong> This
+                      resident stayed under 12 months without an Ended Studies
+                      status. Record the Top Management approver name or
+                      approval reference below.
+                    </div>
+                  </div>
+                )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {clearanceDecisionModal.mode === 'refund'
+                    ? 'Refund Date'
+                    : 'Forfeiture Date'}
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={clearanceDecisionDate}
+                  onChange={(e) => setClearanceDecisionDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                />
+              </div>
+
+              {clearanceDecisionModal.mode === 'refund' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Voucher / Bank Transfer Ref No.
+                  </label>
+                  <input
+                    type="text"
+                    value={clearanceRefNo}
+                    onChange={(e) => setClearanceRefNo(e.target.value)}
+                    placeholder="e.g., PV-2026-014 or IBG-994210"
+                    maxLength={64}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {clearanceDecisionModal.mode === 'refund'
+                    ? clearanceDecisionModal.isAutoEligible
+                      ? 'Approval Note (Optional)'
+                      : 'Top Management Approver / Approval Note (Required)'
+                    : 'Forfeiture Reason / GIS Fund Note'}
+                </label>
+                <textarea
+                  rows={3}
+                  required={
+                    clearanceDecisionModal.mode === 'forfeit' ||
+                    !clearanceDecisionModal.isAutoEligible
+                  }
+                  value={clearanceNote}
+                  onChange={(e) => setClearanceNote(e.target.value)}
+                  maxLength={FIELD_LIMITS.upfrontFeeNotes.max}
+                  placeholder={
+                    clearanceDecisionModal.mode === 'refund'
+                      ? clearanceDecisionModal.isAutoEligible
+                        ? 'e.g., Refunded to student bank account after room inspection'
+                        : 'e.g., Approved by Management (Dato / Director) via memo dated...'
+                      : 'e.g., Did not complete 12-month minimum stay'
+                  }
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                />
+              </div>
+
+              {formError && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                  {formError}
+                </div>
+              )}
+            </div>
+
+            <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-100 bg-slate-50/50 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setClearanceDecisionModal(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className={`px-4 py-2 text-xs font-semibold text-white rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                  clearanceDecisionModal.mode === 'refund'
+                    ? 'bg-emerald-700 hover:bg-emerald-800'
+                    : 'bg-purple-800 hover:bg-purple-900'
+                }`}
+              >
+                {submitting
+                  ? 'Saving...'
+                  : clearanceDecisionModal.mode === 'refund'
+                    ? `Confirm Refund (${formatRM(clearanceDecisionModal.depositAmount)})`
+                    : `Confirm Forfeiture (${formatRM(clearanceDecisionModal.depositAmount)})`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

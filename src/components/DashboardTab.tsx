@@ -44,6 +44,7 @@ interface DashboardTabProps {
   staffRole: StaffRole;
   loading: boolean;
   onNavigate: (tab: TabKey) => void;
+  onOpenDepositClearance?: () => void;
   onRecordPayment: (studentId: string, amount: number) => void;
   onLoadSampleData: () => void;
   seedingData: boolean;
@@ -81,6 +82,7 @@ export function DashboardTab({
   staffRole,
   loading,
   onNavigate,
+  onOpenDepositClearance,
   onRecordPayment,
   onLoadSampleData,
   seedingData,
@@ -199,6 +201,18 @@ export function DashboardTab({
       0
     );
 
+    const pendingCheckedOutDeposits = studentBillings.filter(
+      ({ student, billing }) =>
+        student.status === 'Checked-Out' &&
+        billing.depositPaid > 0.009 &&
+        billing.depositDisposition === 'Held'
+    );
+    const pendingCheckedOutDepositsCount = pendingCheckedOutDeposits.length;
+    const pendingCheckedOutDepositsAmount = pendingCheckedOutDeposits.reduce(
+      (sum, { billing }) => sum + billing.depositPaid,
+      0
+    );
+
     const pendingPhysicalReceiptsCount = scopedPayments.filter(
       (p) => getPhysicalReceiptStatus(p) === 'Pending Issuance'
     ).length;
@@ -222,6 +236,8 @@ export function DashboardTab({
       alumniArrears,
       totalArrears,
       totalDepositsHeld,
+      pendingCheckedOutDepositsCount,
+      pendingCheckedOutDepositsAmount,
       pendingPhysicalReceiptsCount,
     };
   }, [scopedRooms, scopedStudents, scopedPayments, studentBillings, selectedMonth]);
@@ -725,17 +741,41 @@ export function DashboardTab({
         </div>
 
         {/* KPI 5: Total Security Deposits Held */}
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="flex items-center justify-between text-slate-500 text-xs font-medium">
-            <span>Security Deposits Held</span>
-            <ShieldCheck className="w-4 h-4 text-slate-400" />
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between text-slate-500 text-xs font-medium">
+              <span>Security Deposits Held</span>
+              <ShieldCheck className="w-4 h-4 text-slate-400" />
+            </div>
+            <p className="font-display text-2xl font-bold text-blue-900 mt-2 font-mono tabular-nums">
+              {formatRM(metrics.totalDepositsHeld)}
+            </p>
+            <p className="text-xs text-slate-500 mt-1 tabular-nums">
+              Across {metrics.activeCount} active resident contracts
+            </p>
           </div>
-          <p className="font-display text-2xl font-bold text-blue-900 mt-2 font-mono tabular-nums">
-            {formatRM(metrics.totalDepositsHeld)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1 tabular-nums">
-            Across {metrics.activeCount} active resident contracts
-          </p>
+          {metrics.pendingCheckedOutDepositsCount > 0 && (
+            <div className="mt-2">
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenDepositClearance
+                    ? onOpenDepositClearance()
+                    : onNavigate('students')
+                }
+                className="inline-flex items-center gap-1 text-left text-xs font-semibold text-amber-800 hover:text-amber-950 underline decoration-amber-400 underline-offset-2 cursor-pointer"
+              >
+                <span>
+                  {metrics.pendingCheckedOutDepositsCount} checked-out{' '}
+                  {metrics.pendingCheckedOutDepositsCount === 1
+                    ? 'deposit'
+                    : 'deposits'}{' '}
+                  ({formatRM(metrics.pendingCheckedOutDepositsAmount)}) awaiting
+                  refund/forfeiture review &rarr;
+                </span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* KPI 6: Pending Physical Receipts */}

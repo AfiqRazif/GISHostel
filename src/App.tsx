@@ -110,6 +110,8 @@ function HostelPortal() {
   const [fatalError, setFatalError] = useState<Error | null>(null);
   const [paymentPrefill, setPaymentPrefill] =
     useState<PaymentPrefillRequest | null>(null);
+  const [studentsDepositClearanceNonce, setStudentsDepositClearanceNonce] =
+    useState(0);
 
   if (fatalError) {
     throw fatalError;
@@ -456,6 +458,11 @@ function HostelPortal() {
     setActiveTab('payments');
   };
 
+  const handleOpenDepositClearanceFromDashboard = () => {
+    setStudentsDepositClearanceNonce((prev) => prev + 1);
+    setActiveTab('students');
+  };
+
   if (!authReady || (user && checkingAccount)) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
@@ -524,6 +531,7 @@ function HostelPortal() {
               staffRole={currentStaffUser.role}
               loading={dataLoading}
               onNavigate={setActiveTab}
+              onOpenDepositClearance={handleOpenDepositClearanceFromDashboard}
               onRecordPayment={handleRecordPaymentFromDashboard}
               onLoadSampleData={handleLoadSampleData}
               seedingData={seedingData}
@@ -539,6 +547,7 @@ function HostelPortal() {
               staffEmail={staffEmail}
               staffRole={currentStaffUser.role}
               loading={dataLoading}
+              openDepositClearanceNonce={studentsDepositClearanceNonce}
             />
           )}
 

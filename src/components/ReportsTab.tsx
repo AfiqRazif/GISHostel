@@ -842,7 +842,7 @@ export function ReportsTab({
         ) {
           return (
             row.student.status === 'Checked-Out' &&
-            resolveCheckOutReason(row.student.checkOutReason) ===
+            (resolveCheckOutReason(row.student.checkOutReason) || 'Other') ===
               defaulterCheckOutReason
           );
         }
@@ -919,6 +919,152 @@ export function ReportsTab({
       totalRecoverableArrears: roundMoney(totalRecoverableArrears),
     };
   }, [filteredDefaulters]);
+
+  const defaulterBreakdown = useMemo(() => {
+    const calcSharePct = (amount: number, total: number): number =>
+      total > 0.009 ? Math.round((amount / total) * 1000) / 10 : 0;
+
+    let activeCount = 0;
+    let activeArrears = 0;
+    let miaCount = 0;
+    let miaArrears = 0;
+    let quitCount = 0;
+    let quitArrears = 0;
+    let endedCount = 0;
+    let endedArrears = 0;
+    let movingOutCount = 0;
+    let movingOutArrears = 0;
+    let otherCount = 0;
+    let otherArrears = 0;
+    let suspendedCount = 0;
+    let suspendedArrears = 0;
+
+    for (const row of filteredDefaulters) {
+      const bal = row.outstandingBalance;
+      if (row.student.status === 'Active') {
+        activeCount += 1;
+        activeArrears += bal;
+      } else if (row.student.status === 'Checked-Out') {
+        const reason = resolveCheckOutReason(row.student.checkOutReason);
+        if (reason === 'MIA') {
+          miaCount += 1;
+          miaArrears += bal;
+        } else if (reason === 'Quit Studies') {
+          quitCount += 1;
+          quitArrears += bal;
+        } else if (reason === 'Ended Studies') {
+          endedCount += 1;
+          endedArrears += bal;
+        } else if (reason === 'Active - Moving Out') {
+          movingOutCount += 1;
+          movingOutArrears += bal;
+        } else {
+          otherCount += 1;
+          otherArrears += bal;
+        }
+      } else {
+        suspendedCount += 1;
+        suspendedArrears += bal;
+      }
+    }
+
+    const grandTotal = roundMoney(defaulterStats.totalRecoverableArrears);
+    const checkedOutCount =
+      miaCount + quitCount + endedCount + movingOutCount + otherCount;
+    const checkedOutArrears = roundMoney(
+      miaArrears + quitArrears + endedArrears + movingOutArrears + otherArrears
+    );
+
+    const makeBucket = (
+      key: string,
+      label: string,
+      count: number,
+      rawArrears: number,
+      tone: 'emerald' | 'red' | 'orange' | 'slate' | 'blue' | 'amber'
+    ) => {
+      const arrears = roundMoney(rawArrears);
+      return {
+        key,
+        label,
+        count,
+        arrears,
+        sharePct: calcSharePct(arrears, grandTotal),
+        tone,
+      };
+    };
+
+    const activeRow = makeBucket(
+      'active',
+      'Active Residents (In Hostel)',
+      activeCount,
+      activeArrears,
+      'emerald'
+    );
+
+    const checkedOutRows = [
+      makeBucket(
+        'co-mia',
+        'Checked-Out — MIA (Missing in Action)',
+        miaCount,
+        miaArrears,
+        'red'
+      ),
+      makeBucket(
+        'co-quit',
+        'Checked-Out — Quit Studies',
+        quitCount,
+        quitArrears,
+        'orange'
+      ),
+      makeBucket(
+        'co-ended',
+        'Checked-Out — Ended Studies',
+        endedCount,
+        endedArrears,
+        'slate'
+      ),
+      makeBucket(
+        'co-moving',
+        'Checked-Out — Active (Moving Out)',
+        movingOutCount,
+        movingOutArrears,
+        'blue'
+      ),
+      makeBucket(
+        'co-other',
+        'Checked-Out — Other / Unspecified',
+        otherCount,
+        otherArrears,
+        'amber'
+      ),
+    ];
+
+    const checkedOutSubtotal = makeBucket(
+      'co-subtotal',
+      'Checked-Out Subtotal',
+      checkedOutCount,
+      checkedOutArrears,
+      'slate'
+    );
+
+    const suspendedRow = makeBucket(
+      'suspended',
+      'Suspended Residents',
+      suspendedCount,
+      suspendedArrears,
+      'red'
+    );
+
+    return {
+      activeRow,
+      checkedOutRows,
+      checkedOutSubtotal,
+      suspendedRow,
+      grandTotalCount: defaulterStats.totalCount,
+      grandTotalArrears: grandTotal,
+      grandTotalSharePct: grandTotal > 0.009 ? 100 : 0,
+    };
+  }, [filteredDefaulters, defaulterStats.totalCount, defaulterStats.totalRecoverableArrears]);
 
   // Sub-View 3: Deposit & Hostel Registration Fee Summary
   const upfrontFeeReport = useMemo(() => {
@@ -1401,12 +1547,80 @@ export function ReportsTab({
       { Metric: 'High Severity Count', Value: defaulterStats.highCount },
       { Metric: 'Moderate Severity Count', Value: defaulterStats.moderateCount },
       {
+        Metric: 'Active Residents Arrears (RM)',
+        Value: defaulterBreakdown.activeRow.arrears,
+      },
+      {
+        Metric: 'Checked-Out Residents Defaulters Count',
+        Value: defaulterBreakdown.checkedOutSubtotal.count,
+      },
+      {
+        Metric: 'Checked-Out Residents Arrears (RM)',
+        Value: defaulterBreakdown.checkedOutSubtotal.arrears,
+      },
+      {
         Metric: 'Grand Total Outstanding (RM)',
         Value: defaulterStats.totalRecoverableArrears,
       },
     ]);
-    summaryWs['!cols'] = [{ wch: 32 }, { wch: 28 }];
+    summaryWs['!cols'] = [{ wch: 36 }, { wch: 28 }];
     XLSX.utils.book_append_sheet(wb, summaryWs, 'Defaulters Summary');
+
+    // Sheet 3: Arrears Summary by Resident Status & Check-Out Reason
+    const breakdownAoa: Array<Array<string | number>> = [
+      [
+        'Category (Resident Status & Check-Out Reason)',
+        'Defaulter Count',
+        'Total Arrears (RM)',
+        '% Share',
+      ],
+      [
+        defaulterBreakdown.activeRow.label,
+        defaulterBreakdown.activeRow.count,
+        defaulterBreakdown.activeRow.arrears,
+        `${defaulterBreakdown.activeRow.sharePct.toFixed(1)}%`,
+      ],
+      ...defaulterBreakdown.checkedOutRows.map((row) => [
+        row.label,
+        row.count,
+        row.arrears,
+        `${row.sharePct.toFixed(1)}%`,
+      ]),
+      [
+        defaulterBreakdown.checkedOutSubtotal.label,
+        defaulterBreakdown.checkedOutSubtotal.count,
+        defaulterBreakdown.checkedOutSubtotal.arrears,
+        `${defaulterBreakdown.checkedOutSubtotal.sharePct.toFixed(1)}%`,
+      ],
+      ...(defaulterBreakdown.suspendedRow.count > 0
+        ? [
+            [
+              defaulterBreakdown.suspendedRow.label,
+              defaulterBreakdown.suspendedRow.count,
+              defaulterBreakdown.suspendedRow.arrears,
+              `${defaulterBreakdown.suspendedRow.sharePct.toFixed(1)}%`,
+            ],
+          ]
+        : []),
+      [
+        'GRAND TOTAL OUTSTANDING ARREARS (RM)',
+        defaulterBreakdown.grandTotalCount,
+        defaulterBreakdown.grandTotalArrears,
+        `${defaulterBreakdown.grandTotalSharePct.toFixed(1)}%`,
+      ],
+    ];
+    const breakdownWs = XLSX.utils.aoa_to_sheet(breakdownAoa);
+    breakdownWs['!cols'] = [
+      { wch: 44 },
+      { wch: 18 },
+      { wch: 22 },
+      { wch: 14 },
+    ];
+    XLSX.utils.book_append_sheet(
+      wb,
+      breakdownWs,
+      'Arrears by Status & Reason'
+    );
 
     XLSX.writeFile(wb, `gis-hostel-defaulters-report-${todayISO}.xlsx`);
   };
@@ -2560,6 +2774,131 @@ export function ReportsTab({
                   Filtered scope total
                 </p>
               </div>
+            </div>
+          </section>
+
+          {/* Arrears Summary by Resident Status & Check-Out Reason */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden print:border-slate-400 print:rounded-none print:break-inside-avoid">
+            <div className="px-4 sm:px-5 py-3 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-4 flex-wrap print:px-2 print:py-1.5 print:bg-slate-100">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900 tracking-wide uppercase print:text-xs">
+                  Arrears Summary by Resident Status &amp; Check-Out Reason
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 print:text-[9px]">
+                  Breakdown of outstanding arrears across active residents vs. checked-out departure categories · {defaulterFilterSummaryText}
+                </p>
+              </div>
+              <span className="text-xs font-mono font-semibold tabular-nums text-slate-700 print:text-[10px]">
+                Total: {formatRM(defaulterBreakdown.grandTotalArrears)}
+              </span>
+            </div>
+
+            <div className="overflow-x-auto print:overflow-visible">
+              <table className="w-full text-left border-collapse text-xs print:text-[9.5px]">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase print:bg-slate-100">
+                    <th className="px-4 py-2 font-semibold print:px-2 print:py-1">
+                      Resident Status / Check-Out Category
+                    </th>
+                    <th className="px-4 py-2 font-semibold text-right whitespace-nowrap print:px-2 print:py-1">
+                      Defaulter Count
+                    </th>
+                    <th className="px-4 py-2 font-semibold text-right whitespace-nowrap print:px-2 print:py-1">
+                      Total Arrears (RM)
+                    </th>
+                    <th className="px-4 py-2 font-semibold text-right whitespace-nowrap print:px-2 print:py-1">
+                      % Share
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(() => {
+                    const dotColorMap: Record<
+                      'emerald' | 'red' | 'orange' | 'slate' | 'blue' | 'amber',
+                      string
+                    > = {
+                      emerald: 'bg-emerald-600',
+                      red: 'bg-red-600',
+                      orange: 'bg-orange-500',
+                      slate: 'bg-slate-500',
+                      blue: 'bg-blue-700',
+                      amber: 'bg-amber-500',
+                    };
+                    const renderCategoryRow = (
+                      item: typeof defaulterBreakdown.activeRow
+                    ) => (
+                      <tr
+                        key={item.key}
+                        className="hover:bg-slate-50/70 transition-colors"
+                      >
+                        <td className="px-4 py-2 font-medium text-slate-800 print:px-2 print:py-1">
+                          <span className="inline-flex items-center gap-2">
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${dotColorMap[item.tone]}`}
+                              aria-hidden="true"
+                            />
+                            <span>{item.label}</span>
+                          </span>
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-800 print:px-2 print:py-1">
+                          {item.count}
+                        </td>
+                        <td
+                          className={`px-4 py-2 text-right font-mono font-semibold tabular-nums whitespace-nowrap print:px-2 print:py-1 ${
+                            item.arrears > 0.009
+                              ? 'text-slate-900'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {formatRM(item.arrears)}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap print:px-2 print:py-1">
+                          {item.sharePct.toFixed(1)}%
+                        </td>
+                      </tr>
+                    );
+
+                    return (
+                      <>
+                        {renderCategoryRow(defaulterBreakdown.activeRow)}
+                        {defaulterBreakdown.checkedOutRows.map(renderCategoryRow)}
+                        <tr className="bg-slate-100/90 border-t border-slate-300 font-bold text-slate-900 print:bg-slate-100">
+                          <td className="px-4 py-2 print:px-2 print:py-1">
+                            {defaulterBreakdown.checkedOutSubtotal.label}
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums print:px-2 print:py-1">
+                            {defaulterBreakdown.checkedOutSubtotal.count}
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
+                            {formatRM(defaulterBreakdown.checkedOutSubtotal.arrears)}
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1">
+                            {defaulterBreakdown.checkedOutSubtotal.sharePct.toFixed(1)}%
+                          </td>
+                        </tr>
+                        {defaulterBreakdown.suspendedRow.count > 0 &&
+                          renderCategoryRow(defaulterBreakdown.suspendedRow)}
+                      </>
+                    );
+                  })()}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-red-50/70 border-t-2 border-slate-300 font-bold text-red-800 print:bg-slate-200 print:border-slate-500 print:text-slate-900">
+                    <td className="px-4 py-2.5 uppercase text-xs print:px-2 print:py-1.5 print:text-[9.5px]">
+                      Grand Total Outstanding Arrears (RM)
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums print:px-2 print:py-1.5">
+                      {defaulterBreakdown.grandTotalCount}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1.5">
+                      {formatRM(defaulterBreakdown.grandTotalArrears)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-2 print:py-1.5">
+                      {defaulterBreakdown.grandTotalSharePct.toFixed(1)}%
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
             </div>
           </section>
 

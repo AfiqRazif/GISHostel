@@ -132,6 +132,26 @@ export function DashboardTab({
     const activeResidents = studentBillings.filter(
       ({ student }) => student.status === 'Active'
     );
+    const scopedRoomIdSet = new Set(scopedRooms.map((r) => r.roomId.trim()));
+    const unassignedActiveStudents = activeResidents
+      .map(({ student }) => student)
+      .filter((student) => {
+        const roomId = (student.assignedRoomId || '').trim();
+        return !roomId || !scopedRoomIdSet.has(roomId);
+      });
+
+    const activeStudentsByRoomId = new Map<string, Student[]>();
+    for (const { student } of activeResidents) {
+      const roomId = (student.assignedRoomId || '').trim();
+      if (!roomId || !scopedRoomIdSet.has(roomId)) continue;
+      const list = activeStudentsByRoomId.get(roomId) ?? [];
+      list.push(student);
+      activeStudentsByRoomId.set(roomId, list);
+    }
+    const duplicateBedAssignments = Array.from(activeStudentsByRoomId.entries())
+      .filter(([, residents]) => residents.length > 1)
+      .map(([roomId, residents]) => ({ roomId, residents }));
+
     const expectedMonthlyRevenue = activeResidents.reduce(
       (sum, { billing }) => sum + billing.effectiveMonthlyFee,
       0
@@ -189,6 +209,8 @@ export function DashboardTab({
       maintenanceBeds,
       effectiveOccupancyPct,
       activeCount: activeResidents.length,
+      unassignedActiveStudents,
+      duplicateBedAssignments,
       expectedMonthlyRevenue,
       totalMonthlyRebates,
       cashCollectedMonth,
@@ -584,6 +606,51 @@ export function DashboardTab({
             <p className="text-xs text-amber-700 mt-0.5 tabular-nums">
               {metrics.maintenanceBeds} Maintenance
             </p>
+          )}
+          {(metrics.unassignedActiveStudents.length > 0 ||
+            metrics.duplicateBedAssignments.length > 0) && (
+            <div className="mt-2 rounded-lg bg-amber-50 border border-amber-200/80 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800 space-y-1">
+              {metrics.unassignedActiveStudents.length > 0 && (
+                <p>
+                  Note: {metrics.unassignedActiveStudents.length} active{' '}
+                  {metrics.unassignedActiveStudents.length === 1
+                    ? 'resident has'
+                    : 'residents have'}{' '}
+                  no valid bed assigned (
+                  {metrics.unassignedActiveStudents
+                    .map((s) => s.fullName)
+                    .join(', ')}
+                  )
+                </p>
+              )}
+              {metrics.duplicateBedAssignments.length > 0 && (
+                <p>
+                  Note:{' '}
+                  {metrics.duplicateBedAssignments.length === 1
+                    ? `1 bed (${metrics.duplicateBedAssignments[0].roomId}) has ${metrics.duplicateBedAssignments[0].residents.length} active residents assigned (${metrics.duplicateBedAssignments[0].residents
+                        .map((s) => s.fullName)
+                        .join(', ')})`
+                    : `${metrics.duplicateBedAssignments.length} beds have multiple active residents assigned (${metrics.duplicateBedAssignments
+                        .map(
+                          (d) =>
+                            `${d.roomId}: ${d.residents
+                              .map((s) => s.fullName)
+                              .join(', ')}`
+                        )
+                        .join('; ')})`}
+                </p>
+              )}
+              {!isViewer && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('students')}
+                  className="inline-flex items-center gap-1 font-semibold text-amber-900 hover:text-amber-950 underline underline-offset-2 cursor-pointer"
+                >
+                  <span>Fix Room Assignment</span>
+                  <ArrowUpRight className="w-3 h-3" />
+                </button>
+              )}
+            </div>
           )}
         </div>
 

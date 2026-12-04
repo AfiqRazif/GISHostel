@@ -19,6 +19,7 @@ import {
   clampReportMonthIndices,
   DATE_REGEX,
   DepositDisposition,
+  enumerateMonthsISO,
   formatRM,
   getCheckOutReasonBadgeStyle,
   getCheckOutReasonShortLabel,
@@ -35,6 +36,7 @@ import {
   isRoomDecommissioned,
   isSettledPaymentStatus,
   MONTH_REGEX,
+  MonthlyLedgerRow,
   Payment,
   ResidentHostelLocation,
   Room,
@@ -62,6 +64,7 @@ interface ReportsTabProps {
 }
 
 type ReportSubView = 'collection' | 'defaulters' | 'upfrontFees';
+type ManagementSummaryScope = 'cumulative' | 'yearly';
 type MonthRangeKey = 'FULL' | 'H1' | 'H2';
 type DefaulterStatusFilter = 'All' | 'Active' | 'Checked-Out';
 type UpfrontFeeFilterMode =
@@ -71,6 +74,21 @@ type UpfrontFeeFilterMode =
   | 'forfeited'
   | 'refunded';
 type SeverityTier = 'Critical' | 'High' | 'Moderate';
+
+const SHORT_TITLE_MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
 
 const MONTH_LABELS = [
   'JAN',
@@ -149,10 +167,19 @@ interface DefaulterRow {
   unpaidMonthsSpan: string;
   unpaidMonthsBreakdown: string;
   outstandingBalance: number;
+  monthlyLedger: MonthlyLedgerRow[];
 }
 
 function roundMoney(val: number): number {
   return Math.round((val || 0) * 100) / 100;
+}
+
+function formatMonthShortYear(ym: string): string {
+  if (!MONTH_REGEX.test(ym)) return ym;
+  const year = ym.slice(0, 4);
+  const mIdx = Number.parseInt(ym.slice(5, 7), 10) - 1;
+  const mLabel = SHORT_TITLE_MONTHS[mIdx] || ym.slice(5, 7);
+  return `${mLabel} ${year}`;
 }
 
 function formatCompactMoney(val: number): string {
@@ -167,11 +194,15 @@ function computeSectionTotals(
   rows: UnitSummaryRow[],
   monthIndices: number[]
 ): SectionTotals {
-  const monthlyExpected = Array.from({ length: 12 }, () => 0);
-  const monthlyActual = Array.from({ length: 12 }, () => 0);
-  const monthlyTenants = Array.from({ length: 12 }, () => 0);
-  const monthlyOptimal = Array.from({ length: 12 }, () => 0);
-  const monthlyAvailableBeds = Array.from({ length: 12 }, () => 0);
+  const slotCount = rows.reduce(
+    (max, r) => Math.max(max, r.months.length),
+    12
+  );
+  const monthlyExpected = Array.from({ length: slotCount }, () => 0);
+  const monthlyActual = Array.from({ length: slotCount }, () => 0);
+  const monthlyTenants = Array.from({ length: slotCount }, () => 0);
+  const monthlyOptimal = Array.from({ length: slotCount }, () => 0);
+  const monthlyAvailableBeds = Array.from({ length: slotCount }, () => 0);
 
   let totalBeds = 0;
   let optimalMonthlyRent = 0;
@@ -264,6 +295,618 @@ function parseUnitPrefixFromRoomId(roomId: string): {
   return null;
 }
 
+interface BuildHostelCollectionParams {
+  rooms: Room[];
+  students: Student[];
+  payments: Payment[];
+  targetMonths: string[];
+  activeMonthIndices: number[];
+  effectiveOperationStartMonth: string;
+  effectiveAsOfDate: string;
+  disallowFutureYear?: boolean;
+}
+
+function buildHostelCollectionMetrics({
+  rooms,
+  students,
+  payments,
+  targetMonths,
+  activeMonthIndices,
+  effectiveOperationStartMonth,
+  effectiveAsOfDate,
+  disallowFutureYear = false,
+}: BuildHostelCollectionParams): {
+  allUnitRows: UnitSummaryRow[];
+  unallocatedActualTotal: number;
+} {
+  const monthCount = targetMonths.length;
+  const targetMonthIndexMap = new Map<string, number>(
+    targetMonths.map((ym, idx) => [ym, idx])
+  );
+  const activeMonthIndexSet = new Set(activeMonthIndices);
+
+  interface UnitAccumulator {
+    unitKey: string;
+    unitCode: string;
+    location: HostelLocation;
+    block: string;
+    unitNo: string;
+    bedLabels: string[];
+    totalBeds: number;
+    configuredBedsCount: number;
+    optimalMonthlyRent: number;
+    standardMonthlyRate: number;
+    observedRates: Set<number>;
+    legacySourceUnits: Set<string>;
+    tenantBedsByMonth: Array<Map<string, number>>;
+    expectedByMonth: number[];
+    actualByMonth: number[];
+    optimalByMonth: number[];
+    availableBedsByMonth: number[];
+    stayRecordCount: number;
+    paymentRecordCount: number;
+    isArchived: boolean;
+    isConsolidatedLegacy: boolean;
+    isUnitBlockedOff: boolean;
+    blockedOffBeds: number;
+  }
+
+  const unitsByKey = new Map<string, UnitAccumulator>();
+  const roomIdToUnitKey = new Map<string, string>();
+  const unitCodeToUnitKey = new Map<string, string>();
+
+  const makeUnitKey = (
+    location: HostelLocation,
+    block: string,
+    unitNo: string
+  ) =>
+    `${location}::${sanitizeIdSegment(block) || 'X'}::${sanitizeIdSegment(unitNo) || '00'}`;
+
+  const applyRoomCapacityToAccumulator = (
+    acc: UnitAccumulator,
+    room: Pick<Room, 'monthlyRate' | 'availableFrom' | 'createdAt'>,
+    countBed = true
+  ) => {
+    const commMonth = getRoomCommissionMonth(
+      room,
+      effectiveOperationStartMonth
+    );
+    for (let mIdx = 0; mIdx < monthCount; mIdx += 1) {
+      const ym = targetMonths[mIdx];
+      if (ym >= effectiveOperationStartMonth && ym >= commMonth) {
+        acc.optimalByMonth[mIdx] += room.monthlyRate || 0;
+        if (countBed) {
+          acc.availableBedsByMonth[mIdx] += 1;
+        }
+      }
+    }
+  };
+
+  const ensureJatiPastAccumulator = (): UnitAccumulator => {
+    let existing = unitsByKey.get(JATI_PAST_UNIT_KEY);
+    if (!existing) {
+      existing = {
+        unitKey: JATI_PAST_UNIT_KEY,
+        unitCode: 'Jati (Past)',
+        location: 'Apartment Desa Jati 2',
+        block: 'Legacy',
+        unitNo: 'Jati (Past)',
+        bedLabels: [],
+        totalBeds: 0,
+        configuredBedsCount: 0,
+        optimalMonthlyRent: 0,
+        standardMonthlyRate: 0,
+        observedRates: new Set<number>(),
+        legacySourceUnits: new Set<string>(),
+        tenantBedsByMonth: Array.from(
+          { length: monthCount },
+          () => new Map<string, number>()
+        ),
+        expectedByMonth: Array.from({ length: monthCount }, () => 0),
+        actualByMonth: Array.from({ length: monthCount }, () => 0),
+        optimalByMonth: Array.from({ length: monthCount }, () => 0),
+        availableBedsByMonth: Array.from({ length: monthCount }, () => 0),
+        stayRecordCount: 0,
+        paymentRecordCount: 0,
+        isArchived: true,
+        isConsolidatedLegacy: true,
+        isUnitBlockedOff: false,
+        blockedOffBeds: 0,
+      };
+      unitsByKey.set(JATI_PAST_UNIT_KEY, existing);
+    }
+    return existing;
+  };
+
+  const roomsByUnit = new Map<string, Room[]>();
+  for (const r of rooms) {
+    if (isJatiPastRoom(r)) {
+      const legacyAcc = ensureJatiPastAccumulator();
+      if (isRoomDecommissioned(r)) {
+        legacyAcc.blockedOffBeds += 1;
+      } else {
+        legacyAcc.configuredBedsCount += 1;
+        legacyAcc.totalBeds += 1;
+        legacyAcc.optimalMonthlyRent = roundMoney(
+          legacyAcc.optimalMonthlyRent + (r.monthlyRate || 0)
+        );
+        applyRoomCapacityToAccumulator(legacyAcc, r, true);
+      }
+      if (typeof r.monthlyRate === 'number' && r.monthlyRate >= 0) {
+        legacyAcc.observedRates.add(roundMoney(r.monthlyRate));
+      }
+      legacyAcc.bedLabels.push(r.bedSlot);
+      legacyAcc.legacySourceUnits.add(r.roomId || r.unitNo || 'Jati (Past)');
+      const normJatiRoomId = normalizeRoomIdKey(r.roomId);
+      if (normJatiRoomId) {
+        roomIdToUnitKey.set(normJatiRoomId, JATI_PAST_UNIT_KEY);
+      }
+      continue;
+    }
+    const uKey = makeUnitKey(r.location, r.block, r.unitNo);
+    const list = roomsByUnit.get(uKey) || [];
+    list.push(r);
+    roomsByUnit.set(uKey, list);
+  }
+
+  for (const [uKey, unitRooms] of roomsByUnit.entries()) {
+    const sortedBeds = [...unitRooms].sort((a, b) =>
+      a.bedSlot.localeCompare(b.bedSlot, undefined, { numeric: true })
+    );
+    const activeCapacityBeds = sortedBeds.filter(
+      (b) => !isRoomDecommissioned(b)
+    );
+    const blockedOffBedsCount = sortedBeds.length - activeCapacityBeds.length;
+    const isUnitBlockedOff =
+      sortedBeds.length > 0 && activeCapacityBeds.length === 0;
+    const sample = sortedBeds[0];
+    const prefix = getLocationPrefix(sample.location);
+    const blk = sanitizeIdSegment(sample.block) || 'X';
+    const uNo = sanitizeIdSegment(sample.unitNo) || '00';
+    const defaultUnitCode = `${prefix}-${blk}-${uNo}`;
+    const unitCode =
+      sortedBeds.length === 1 &&
+      !sortedBeds[0].roomId.toUpperCase().startsWith(`${defaultUnitCode}-`)
+        ? sortedBeds[0].roomId
+        : defaultUnitCode;
+    const totalBeds = activeCapacityBeds.length;
+    const optimalMonthlyRent = roundMoney(
+      activeCapacityBeds.reduce((sum, bed) => sum + (bed.monthlyRate || 0), 0)
+    );
+    const standardMonthlyRate =
+      activeCapacityBeds.length > 0
+        ? roundMoney(optimalMonthlyRent / activeCapacityBeds.length)
+        : sortedBeds.length > 0
+          ? roundMoney(
+              sortedBeds.reduce((sum, bed) => sum + (bed.monthlyRate || 0), 0) /
+                sortedBeds.length
+            )
+          : 0;
+    const rateSourceBeds =
+      activeCapacityBeds.length > 0 ? activeCapacityBeds : sortedBeds;
+    const observedRates = new Set<number>(
+      rateSourceBeds.map((b) => roundMoney(b.monthlyRate || 0))
+    );
+
+    const unitAcc: UnitAccumulator = {
+      unitKey: uKey,
+      unitCode,
+      location: sample.location,
+      block: sample.block,
+      unitNo: sample.unitNo,
+      bedLabels: sortedBeds.map((b) => b.bedSlot),
+      totalBeds,
+      configuredBedsCount: activeCapacityBeds.length,
+      optimalMonthlyRent,
+      standardMonthlyRate,
+      observedRates,
+      legacySourceUnits: new Set<string>(),
+      tenantBedsByMonth: Array.from(
+        { length: monthCount },
+        () => new Map<string, number>()
+      ),
+      expectedByMonth: Array.from({ length: monthCount }, () => 0),
+      actualByMonth: Array.from({ length: monthCount }, () => 0),
+      optimalByMonth: Array.from({ length: monthCount }, () => 0),
+      availableBedsByMonth: Array.from({ length: monthCount }, () => 0),
+      stayRecordCount: 0,
+      paymentRecordCount: 0,
+      isArchived: false,
+      isConsolidatedLegacy: false,
+      isUnitBlockedOff,
+      blockedOffBeds: blockedOffBedsCount,
+    };
+    for (const bed of activeCapacityBeds) {
+      applyRoomCapacityToAccumulator(unitAcc, bed, true);
+    }
+
+    unitsByKey.set(uKey, unitAcc);
+    unitCodeToUnitKey.set(defaultUnitCode.toUpperCase(), uKey);
+    unitCodeToUnitKey.set(unitCode.toUpperCase(), uKey);
+    for (const bed of sortedBeds) {
+      const normBedId = normalizeRoomIdKey(bed.roomId);
+      if (normBedId) {
+        roomIdToUnitKey.set(normBedId, uKey);
+      }
+    }
+  }
+
+  const resolveOrCreateUnitKey = (
+    rawRoomId: string,
+    fallbackLocation?: ResidentHostelLocation,
+    fallbackRate?: number
+  ): string | null => {
+    const cleanRoomId = (rawRoomId || '').trim();
+    const normalizedRoomId = normalizeRoomIdKey(cleanRoomId);
+    if (!normalizedRoomId) return null;
+
+    if (isJatiPastIdentifier(normalizedRoomId)) {
+      const legacyAcc = ensureJatiPastAccumulator();
+      legacyAcc.legacySourceUnits.add(cleanRoomId);
+      if (typeof fallbackRate === 'number' && fallbackRate > 0) {
+        legacyAcc.observedRates.add(roundMoney(fallbackRate));
+      }
+      roomIdToUnitKey.set(normalizedRoomId, JATI_PAST_UNIT_KEY);
+      return JATI_PAST_UNIT_KEY;
+    }
+
+    const exact = roomIdToUnitKey.get(normalizedRoomId);
+    if (exact) return exact;
+
+    const parsed = parseUnitPrefixFromRoomId(normalizedRoomId);
+    if (parsed) {
+      const matchedCode = unitCodeToUnitKey.get(parsed.unitCode.toUpperCase());
+      if (matchedCode) {
+        roomIdToUnitKey.set(normalizedRoomId, matchedCode);
+        return matchedCode;
+      }
+      const newKey = makeUnitKey(parsed.location, parsed.block, parsed.unitNo);
+      if (!unitsByKey.has(newKey)) {
+        const rate = roundMoney(fallbackRate || 0);
+        const acc: UnitAccumulator = {
+          unitKey: newKey,
+          unitCode: parsed.unitCode,
+          location: parsed.location,
+          block: parsed.block,
+          unitNo: parsed.unitNo,
+          bedLabels: [cleanRoomId],
+          totalBeds: 1,
+          configuredBedsCount: 1,
+          optimalMonthlyRent: rate,
+          standardMonthlyRate: rate,
+          observedRates: new Set<number>([rate]),
+          legacySourceUnits: new Set<string>(),
+          tenantBedsByMonth: Array.from(
+            { length: monthCount },
+            () => new Map<string, number>()
+          ),
+          expectedByMonth: Array.from({ length: monthCount }, () => 0),
+          actualByMonth: Array.from({ length: monthCount }, () => 0),
+          optimalByMonth: Array.from({ length: monthCount }, () => 0),
+          availableBedsByMonth: Array.from({ length: monthCount }, () => 0),
+          stayRecordCount: 0,
+          paymentRecordCount: 0,
+          isArchived: true,
+          isConsolidatedLegacy: false,
+          isUnitBlockedOff: false,
+          blockedOffBeds: 0,
+        };
+        applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
+        unitsByKey.set(newKey, acc);
+        unitCodeToUnitKey.set(parsed.unitCode.toUpperCase(), newKey);
+      }
+      roomIdToUnitKey.set(normalizedRoomId, newKey);
+      return newKey;
+    }
+
+    if (fallbackLocation && fallbackLocation !== 'Unassigned') {
+      const newKey = `${fallbackLocation}::ARCHIVED::${normalizedRoomId}`;
+      if (!unitsByKey.has(newKey)) {
+        const rate = roundMoney(fallbackRate || 0);
+        const acc: UnitAccumulator = {
+          unitKey: newKey,
+          unitCode: cleanRoomId,
+          location: fallbackLocation,
+          block: '-',
+          unitNo: cleanRoomId,
+          bedLabels: [cleanRoomId],
+          totalBeds: 1,
+          configuredBedsCount: 1,
+          optimalMonthlyRent: rate,
+          standardMonthlyRate: rate,
+          observedRates: new Set<number>([rate]),
+          legacySourceUnits: new Set<string>(),
+          tenantBedsByMonth: Array.from(
+            { length: monthCount },
+            () => new Map<string, number>()
+          ),
+          expectedByMonth: Array.from({ length: monthCount }, () => 0),
+          actualByMonth: Array.from({ length: monthCount }, () => 0),
+          optimalByMonth: Array.from({ length: monthCount }, () => 0),
+          availableBedsByMonth: Array.from({ length: monthCount }, () => 0),
+          stayRecordCount: 0,
+          paymentRecordCount: 0,
+          isArchived: true,
+          isConsolidatedLegacy: false,
+          isUnitBlockedOff: false,
+          blockedOffBeds: 0,
+        };
+        applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
+        unitsByKey.set(newKey, acc);
+      }
+      roomIdToUnitKey.set(normalizedRoomId, newKey);
+      return newKey;
+    }
+
+    return null;
+  };
+
+  const studentMonthUnitMap = new Map<string, string>();
+  const studentById = new Map(students.map((s) => [s.studentId, s]));
+
+  // 1. Allocate expected rent and tenant counts from stayHistory segments (clamped >= operation start)
+  for (const student of students) {
+    const billing = calculateResidentBilling(
+      student,
+      payments,
+      effectiveAsOfDate
+    );
+
+    for (const sb of billing.segments) {
+      const seg = sb.segment;
+      if (
+        !DATE_REGEX.test(seg.startDate) ||
+        seg.startDate > effectiveAsOfDate ||
+        disallowFutureYear
+      ) {
+        continue;
+      }
+
+      const activePeriodMonths = sb.billedMonths.filter(
+        (ym) =>
+          targetMonthIndexMap.has(ym) && ym >= effectiveOperationStartMonth
+      );
+      if (activePeriodMonths.length === 0) {
+        continue;
+      }
+
+      const targetUnitKey = resolveOrCreateUnitKey(
+        seg.roomId || student.assignedRoomId,
+        seg.hostelLocation !== 'Unassigned'
+          ? seg.hostelLocation
+          : student.hostelLocation,
+        seg.standardRoomRate
+      );
+      if (!targetUnitKey) continue;
+      const unitAcc = unitsByKey.get(targetUnitKey);
+      if (!unitAcc) continue;
+
+      const segStartYM = seg.startDate.slice(0, 7);
+      const segFirstCharge =
+        typeof seg.firstMonthCharge === 'number'
+          ? roundMoney(Math.max(0, seg.firstMonthCharge))
+          : calculateFirstMonthDefaults(seg.startDate, seg.effectiveMonthlyFee)
+              .firstMonthCharge;
+
+      for (const ym of activePeriodMonths) {
+        const mIdx = targetMonthIndexMap.get(ym);
+        if (mIdx === undefined) continue;
+
+        const monthExpected =
+          ym === segStartYM ? segFirstCharge : seg.effectiveMonthlyFee;
+        const segBeds =
+          seg.occupancyMode === 'Unassigned'
+            ? 0
+            : Math.max(1, Math.floor(Number(seg.bedsOccupied) || 1));
+        const prevBeds =
+          unitAcc.tenantBedsByMonth[mIdx].get(student.studentId) ?? 0;
+        unitAcc.tenantBedsByMonth[mIdx].set(
+          student.studentId,
+          Math.max(prevBeds, segBeds)
+        );
+        unitAcc.expectedByMonth[mIdx] += monthExpected;
+        if (activeMonthIndexSet.has(mIdx)) {
+          unitAcc.stayRecordCount += 1;
+        }
+        studentMonthUnitMap.set(`${student.studentId}::${ym}`, targetUnitKey);
+      }
+    }
+  }
+
+  // 2. Allocate actual Monthly Rent payments and Rent Refunds (+ Leniency Waivers) in targetMonths (>= operation start)
+  let unallocatedActualTotal = 0;
+  for (const p of payments) {
+    const isRentPayment =
+      p.status === 'Paid' && p.paymentType === 'Monthly Rent';
+    const isRentRefund =
+      isSettledPaymentStatus(p.status) && p.paymentType === 'Rent Refund';
+
+    if (
+      (!isRentPayment && !isRentRefund) ||
+      !p.billingMonth ||
+      !targetMonthIndexMap.has(p.billingMonth) ||
+      p.billingMonth < effectiveOperationStartMonth
+    ) {
+      continue;
+    }
+    const mIdx = targetMonthIndexMap.get(p.billingMonth);
+    if (mIdx === undefined) continue;
+
+    const student = studentById.get(p.studentId);
+    let unitKey: string | null =
+      studentMonthUnitMap.get(`${p.studentId}::${p.billingMonth}`) || null;
+
+    if (!unitKey) {
+      unitKey = resolveOrCreateUnitKey(
+        p.roomId || student?.assignedRoomId || '',
+        p.hostelLocation !== 'Unassigned'
+          ? p.hostelLocation
+          : student?.hostelLocation
+      );
+    }
+
+    if (isRentPayment) {
+      const payAmt = p.amount || 0;
+      if (unitKey && unitsByKey.has(unitKey)) {
+        const targetUnit = unitsByKey.get(unitKey)!;
+        targetUnit.actualByMonth[mIdx] += payAmt;
+        if (activeMonthIndexSet.has(mIdx) && Math.abs(payAmt) > 0.0001) {
+          targetUnit.paymentRecordCount += 1;
+        }
+      } else {
+        unallocatedActualTotal += payAmt;
+      }
+    } else if (isRentRefund) {
+      const refundAmt = p.amount || 0;
+      const waivedAmt = getRentRefundWaivedAmount(p);
+      if (unitKey && unitsByKey.has(unitKey)) {
+        const targetUnit = unitsByKey.get(unitKey)!;
+        targetUnit.actualByMonth[mIdx] -= refundAmt;
+        if (waivedAmt > 0) {
+          targetUnit.expectedByMonth[mIdx] -= waivedAmt;
+        }
+        if (
+          activeMonthIndexSet.has(mIdx) &&
+          (Math.abs(refundAmt) > 0.0001 || waivedAmt > 0.0001)
+        ) {
+          targetUnit.paymentRecordCount += 1;
+        }
+      } else {
+        unallocatedActualTotal -= refundAmt;
+      }
+    }
+  }
+
+  // 3. Convert accumulators into sorted UnitSummaryRow objects
+  const allUnitRows: UnitSummaryRow[] = Array.from(unitsByKey.values())
+    .filter((acc) => {
+      if (
+        !acc.isArchived &&
+        !acc.isConsolidatedLegacy &&
+        !acc.isUnitBlockedOff
+      ) {
+        return true;
+      }
+      const periodTenants = activeMonthIndices.reduce(
+        (sum, idx) =>
+          sum +
+          Array.from(acc.tenantBedsByMonth[idx]?.values() || []).reduce(
+            (s, beds) => s + beds,
+            0
+          ),
+        0
+      );
+      const periodExpectedAbs = activeMonthIndices.reduce(
+        (sum, idx) =>
+          sum + Math.max(0, roundMoney(acc.expectedByMonth[idx] || 0)),
+        0
+      );
+      const periodActualAbs = activeMonthIndices.reduce(
+        (sum, idx) =>
+          sum + Math.max(0, roundMoney(acc.actualByMonth[idx] || 0)),
+        0
+      );
+      return (
+        periodTenants > 0 ||
+        acc.stayRecordCount > 0 ||
+        acc.paymentRecordCount > 0 ||
+        periodExpectedAbs > 0.009 ||
+        periodActualAbs > 0.009
+      );
+    })
+    .map((acc) => {
+      const months: MonthCellData[] = Array.from(
+        { length: monthCount },
+        (_, idx) => ({
+          tenantCount: Array.from(acc.tenantBedsByMonth[idx].values()).reduce(
+            (sum, beds) => sum + beds,
+            0
+          ),
+          expected: Math.max(0, roundMoney(acc.expectedByMonth[idx])),
+          actual: Math.max(0, roundMoney(acc.actualByMonth[idx])),
+          optimal: Math.max(0, roundMoney(acc.optimalByMonth[idx])),
+          availableBeds: Math.max(0, acc.availableBedsByMonth[idx]),
+        })
+      );
+      const periodOptimalPotential = roundMoney(
+        activeMonthIndices.reduce(
+          (sum, idx) => sum + (months[idx]?.optimal || 0),
+          0
+        )
+      );
+      const periodExpected = roundMoney(
+        activeMonthIndices.reduce(
+          (sum, idx) => sum + (months[idx]?.expected || 0),
+          0
+        )
+      );
+      const periodActual = roundMoney(
+        activeMonthIndices.reduce(
+          (sum, idx) => sum + (months[idx]?.actual || 0),
+          0
+        )
+      );
+
+      const hasConfiguredBeds =
+        !acc.isConsolidatedLegacy || acc.configuredBedsCount > 0;
+      const rateList = Array.from(acc.observedRates).filter((r) => r >= 0);
+      const hasVaryingRates =
+        acc.isConsolidatedLegacy && rateList.length > 1;
+      const resolvedStandardRate =
+        acc.configuredBedsCount > 0
+          ? roundMoney(acc.optimalMonthlyRent / acc.configuredBedsCount)
+          : rateList.length > 0
+            ? roundMoney(
+                rateList.reduce((sum, r) => sum + r, 0) / rateList.length
+              )
+            : acc.standardMonthlyRate;
+
+      return {
+        unitKey: acc.unitKey,
+        unitCode: acc.unitCode,
+        location: acc.location,
+        block: acc.block,
+        unitNo: acc.unitNo,
+        bedLabels: acc.bedLabels,
+        totalBeds: acc.totalBeds,
+        hasConfiguredBeds,
+        hasVaryingRates,
+        standardMonthlyRate: resolvedStandardRate,
+        optimalMonthlyRent: acc.optimalMonthlyRent,
+        months,
+        periodOptimalPotential,
+        periodExpected,
+        periodActual,
+        periodOutstanding: roundMoney(periodExpected - periodActual),
+        isArchived: acc.isArchived,
+        isConsolidatedLegacy: acc.isConsolidatedLegacy,
+        isUnitBlockedOff: acc.isUnitBlockedOff,
+        blockedOffBeds: acc.blockedOffBeds,
+        legacySourceCount: acc.legacySourceUnits.size,
+      };
+    })
+    .sort((a, b) => {
+      if (a.location !== b.location) {
+        return a.location.localeCompare(b.location);
+      }
+      if (Boolean(a.isConsolidatedLegacy) !== Boolean(b.isConsolidatedLegacy)) {
+        return a.isConsolidatedLegacy ? 1 : -1;
+      }
+      const blkCmp = a.block.localeCompare(b.block, undefined, { numeric: true });
+      if (blkCmp !== 0) return blkCmp;
+      const unitCmp = a.unitNo.localeCompare(b.unitNo, undefined, {
+        numeric: true,
+      });
+      if (unitCmp !== 0) return unitCmp;
+      return a.unitCode.localeCompare(b.unitCode, undefined, { numeric: true });
+    });
+
+  return {
+    allUnitRows,
+    unallocatedActualTotal: roundMoney(unallocatedActualTotal),
+  };
+}
+
 export function ReportsTab({
   rooms,
   students,
@@ -277,6 +920,8 @@ export function ReportsTab({
   const currentYear = Number.parseInt(todayISO.slice(0, 4), 10) || 2026;
 
   const [subView, setSubView] = useState<ReportSubView>('collection');
+  const [managementSummaryScope, setManagementSummaryScope] =
+    useState<ManagementSummaryScope>('cumulative');
   const [printMode, setPrintMode] = useState<'standard' | 'managementBrief'>(
     'standard'
   );
@@ -436,548 +1081,21 @@ export function ReportsTab({
           ? todayISO
           : `${effectiveSelectedYear}-01-01`;
 
-    interface UnitAccumulator {
-      unitKey: string;
-      unitCode: string;
-      location: HostelLocation;
-      block: string;
-      unitNo: string;
-      bedLabels: string[];
-      totalBeds: number;
-      configuredBedsCount: number;
-      optimalMonthlyRent: number;
-      standardMonthlyRate: number;
-      observedRates: Set<number>;
-      legacySourceUnits: Set<string>;
-      tenantBedsByMonth: Array<Map<string, number>>;
-      expectedByMonth: number[];
-      actualByMonth: number[];
-      optimalByMonth: number[];
-      availableBedsByMonth: number[];
-      stayRecordCount: number;
-      paymentRecordCount: number;
-      isArchived: boolean;
-      isConsolidatedLegacy: boolean;
-      isUnitBlockedOff: boolean;
-      blockedOffBeds: number;
-    }
+    const yearMonths = Array.from(
+      { length: 12 },
+      (_, mIdx) => `${effectiveSelectedYear}-${String(mIdx + 1).padStart(2, '0')}`
+    );
 
-    const unitsByKey = new Map<string, UnitAccumulator>();
-    const roomIdToUnitKey = new Map<string, string>();
-    const unitCodeToUnitKey = new Map<string, string>();
-
-    const makeUnitKey = (
-      location: HostelLocation,
-      block: string,
-      unitNo: string
-    ) =>
-      `${location}::${sanitizeIdSegment(block) || 'X'}::${sanitizeIdSegment(unitNo) || '00'}`;
-
-    const applyRoomCapacityToAccumulator = (
-      acc: UnitAccumulator,
-      room: Pick<Room, 'monthlyRate' | 'availableFrom' | 'createdAt'>,
-      countBed = true
-    ) => {
-      const commMonth = getRoomCommissionMonth(
-        room,
-        effectiveOperationStartMonth
-      );
-      for (let mIdx = 0; mIdx < 12; mIdx += 1) {
-        const ym = `${effectiveSelectedYear}-${String(mIdx + 1).padStart(2, '0')}`;
-        if (ym >= effectiveOperationStartMonth && ym >= commMonth) {
-          acc.optimalByMonth[mIdx] += room.monthlyRate || 0;
-          if (countBed) {
-            acc.availableBedsByMonth[mIdx] += 1;
-          }
-        }
-      }
-    };
-
-    const ensureJatiPastAccumulator = (): UnitAccumulator => {
-      let existing = unitsByKey.get(JATI_PAST_UNIT_KEY);
-      if (!existing) {
-        existing = {
-          unitKey: JATI_PAST_UNIT_KEY,
-          unitCode: 'Jati (Past)',
-          location: 'Apartment Desa Jati 2',
-          block: 'Legacy',
-          unitNo: 'Jati (Past)',
-          bedLabels: [],
-          totalBeds: 0,
-          configuredBedsCount: 0,
-          optimalMonthlyRent: 0,
-          standardMonthlyRate: 0,
-          observedRates: new Set<number>(),
-          legacySourceUnits: new Set<string>(),
-          tenantBedsByMonth: Array.from({ length: 12 }, () => new Map<string, number>()),
-          expectedByMonth: Array.from({ length: 12 }, () => 0),
-          actualByMonth: Array.from({ length: 12 }, () => 0),
-          optimalByMonth: Array.from({ length: 12 }, () => 0),
-          availableBedsByMonth: Array.from({ length: 12 }, () => 0),
-          stayRecordCount: 0,
-          paymentRecordCount: 0,
-          isArchived: true,
-          isConsolidatedLegacy: true,
-          isUnitBlockedOff: false,
-          blockedOffBeds: 0,
-        };
-        unitsByKey.set(JATI_PAST_UNIT_KEY, existing);
-      }
-      return existing;
-    };
-
-    // Group existing rooms into physical units (consolidating any "Jati (Past) ..." rooms)
-    const roomsByUnit = new Map<string, Room[]>();
-    for (const r of rooms) {
-      if (isJatiPastRoom(r)) {
-        const legacyAcc = ensureJatiPastAccumulator();
-        if (isRoomDecommissioned(r)) {
-          legacyAcc.blockedOffBeds += 1;
-        } else {
-          legacyAcc.configuredBedsCount += 1;
-          legacyAcc.totalBeds += 1;
-          legacyAcc.optimalMonthlyRent = roundMoney(
-            legacyAcc.optimalMonthlyRent + (r.monthlyRate || 0)
-          );
-          applyRoomCapacityToAccumulator(legacyAcc, r, true);
-        }
-        if (typeof r.monthlyRate === 'number' && r.monthlyRate >= 0) {
-          legacyAcc.observedRates.add(roundMoney(r.monthlyRate));
-        }
-        legacyAcc.bedLabels.push(r.bedSlot);
-        legacyAcc.legacySourceUnits.add(r.roomId || r.unitNo || 'Jati (Past)');
-        const normJatiRoomId = normalizeRoomIdKey(r.roomId);
-        if (normJatiRoomId) {
-          roomIdToUnitKey.set(normJatiRoomId, JATI_PAST_UNIT_KEY);
-        }
-        continue;
-      }
-      const uKey = makeUnitKey(r.location, r.block, r.unitNo);
-      const list = roomsByUnit.get(uKey) || [];
-      list.push(r);
-      roomsByUnit.set(uKey, list);
-    }
-
-    for (const [uKey, unitRooms] of roomsByUnit.entries()) {
-      const sortedBeds = [...unitRooms].sort((a, b) =>
-        a.bedSlot.localeCompare(b.bedSlot, undefined, { numeric: true })
-      );
-      const activeCapacityBeds = sortedBeds.filter(
-        (b) => !isRoomDecommissioned(b)
-      );
-      const blockedOffBedsCount = sortedBeds.length - activeCapacityBeds.length;
-      const isUnitBlockedOff =
-        sortedBeds.length > 0 && activeCapacityBeds.length === 0;
-      const sample = sortedBeds[0];
-      const prefix = getLocationPrefix(sample.location);
-      const blk = sanitizeIdSegment(sample.block) || 'X';
-      const uNo = sanitizeIdSegment(sample.unitNo) || '00';
-      const defaultUnitCode = `${prefix}-${blk}-${uNo}`;
-      const unitCode =
-        sortedBeds.length === 1 &&
-        !sortedBeds[0].roomId.toUpperCase().startsWith(`${defaultUnitCode}-`)
-          ? sortedBeds[0].roomId
-          : defaultUnitCode;
-      const totalBeds = activeCapacityBeds.length;
-      const optimalMonthlyRent = roundMoney(
-        activeCapacityBeds.reduce((sum, bed) => sum + (bed.monthlyRate || 0), 0)
-      );
-      const standardMonthlyRate =
-        activeCapacityBeds.length > 0
-          ? roundMoney(optimalMonthlyRent / activeCapacityBeds.length)
-          : sortedBeds.length > 0
-            ? roundMoney(
-                sortedBeds.reduce((sum, bed) => sum + (bed.monthlyRate || 0), 0) /
-                  sortedBeds.length
-              )
-            : 0;
-      const rateSourceBeds =
-        activeCapacityBeds.length > 0 ? activeCapacityBeds : sortedBeds;
-      const observedRates = new Set<number>(
-        rateSourceBeds.map((b) => roundMoney(b.monthlyRate || 0))
-      );
-
-      const unitAcc: UnitAccumulator = {
-        unitKey: uKey,
-        unitCode,
-        location: sample.location,
-        block: sample.block,
-        unitNo: sample.unitNo,
-        bedLabels: sortedBeds.map((b) => b.bedSlot),
-        totalBeds,
-        configuredBedsCount: activeCapacityBeds.length,
-        optimalMonthlyRent,
-        standardMonthlyRate,
-        observedRates,
-        legacySourceUnits: new Set<string>(),
-        tenantBedsByMonth: Array.from({ length: 12 }, () => new Map<string, number>()),
-        expectedByMonth: Array.from({ length: 12 }, () => 0),
-        actualByMonth: Array.from({ length: 12 }, () => 0),
-        optimalByMonth: Array.from({ length: 12 }, () => 0),
-        availableBedsByMonth: Array.from({ length: 12 }, () => 0),
-        stayRecordCount: 0,
-        paymentRecordCount: 0,
-        isArchived: false,
-        isConsolidatedLegacy: false,
-        isUnitBlockedOff,
-        blockedOffBeds: blockedOffBedsCount,
-      };
-      for (const bed of activeCapacityBeds) {
-        applyRoomCapacityToAccumulator(unitAcc, bed, true);
-      }
-
-      unitsByKey.set(uKey, unitAcc);
-
-      unitCodeToUnitKey.set(defaultUnitCode.toUpperCase(), uKey);
-      unitCodeToUnitKey.set(unitCode.toUpperCase(), uKey);
-      for (const bed of sortedBeds) {
-        const normBedId = normalizeRoomIdKey(bed.roomId);
-        if (normBedId) {
-          roomIdToUnitKey.set(normBedId, uKey);
-        }
-      }
-    }
-
-    const resolveOrCreateUnitKey = (
-      rawRoomId: string,
-      fallbackLocation?: ResidentHostelLocation,
-      fallbackRate?: number
-    ): string | null => {
-      const cleanRoomId = (rawRoomId || '').trim();
-      const normalizedRoomId = normalizeRoomIdKey(cleanRoomId);
-      if (!normalizedRoomId) return null;
-
-      if (isJatiPastIdentifier(normalizedRoomId)) {
-        const legacyAcc = ensureJatiPastAccumulator();
-        legacyAcc.legacySourceUnits.add(cleanRoomId);
-        if (typeof fallbackRate === 'number' && fallbackRate > 0) {
-          legacyAcc.observedRates.add(roundMoney(fallbackRate));
-        }
-        roomIdToUnitKey.set(normalizedRoomId, JATI_PAST_UNIT_KEY);
-        return JATI_PAST_UNIT_KEY;
-      }
-
-      const exact = roomIdToUnitKey.get(normalizedRoomId);
-      if (exact) return exact;
-
-      const parsed = parseUnitPrefixFromRoomId(normalizedRoomId);
-      if (parsed) {
-        const matchedCode = unitCodeToUnitKey.get(parsed.unitCode.toUpperCase());
-        if (matchedCode) {
-          roomIdToUnitKey.set(normalizedRoomId, matchedCode);
-          return matchedCode;
-        }
-        const newKey = makeUnitKey(parsed.location, parsed.block, parsed.unitNo);
-        if (!unitsByKey.has(newKey)) {
-          const rate = roundMoney(fallbackRate || 0);
-          const acc: UnitAccumulator = {
-            unitKey: newKey,
-            unitCode: parsed.unitCode,
-            location: parsed.location,
-            block: parsed.block,
-            unitNo: parsed.unitNo,
-            bedLabels: [cleanRoomId],
-            totalBeds: 1,
-            configuredBedsCount: 1,
-            optimalMonthlyRent: rate,
-            standardMonthlyRate: rate,
-            observedRates: new Set<number>([rate]),
-            legacySourceUnits: new Set<string>(),
-            tenantBedsByMonth: Array.from({ length: 12 }, () => new Map<string, number>()),
-            expectedByMonth: Array.from({ length: 12 }, () => 0),
-            actualByMonth: Array.from({ length: 12 }, () => 0),
-            optimalByMonth: Array.from({ length: 12 }, () => 0),
-            availableBedsByMonth: Array.from({ length: 12 }, () => 0),
-            stayRecordCount: 0,
-            paymentRecordCount: 0,
-            isArchived: true,
-            isConsolidatedLegacy: false,
-            isUnitBlockedOff: false,
-            blockedOffBeds: 0,
-          };
-          applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
-          unitsByKey.set(newKey, acc);
-          unitCodeToUnitKey.set(parsed.unitCode.toUpperCase(), newKey);
-        }
-        roomIdToUnitKey.set(normalizedRoomId, newKey);
-        return newKey;
-      }
-
-      if (fallbackLocation && fallbackLocation !== 'Unassigned') {
-        const newKey = `${fallbackLocation}::ARCHIVED::${normalizedRoomId}`;
-        if (!unitsByKey.has(newKey)) {
-          const rate = roundMoney(fallbackRate || 0);
-          const acc: UnitAccumulator = {
-            unitKey: newKey,
-            unitCode: cleanRoomId,
-            location: fallbackLocation,
-            block: '-',
-            unitNo: cleanRoomId,
-            bedLabels: [cleanRoomId],
-            totalBeds: 1,
-            configuredBedsCount: 1,
-            optimalMonthlyRent: rate,
-            standardMonthlyRate: rate,
-            observedRates: new Set<number>([rate]),
-            legacySourceUnits: new Set<string>(),
-            tenantBedsByMonth: Array.from({ length: 12 }, () => new Map<string, number>()),
-            expectedByMonth: Array.from({ length: 12 }, () => 0),
-            actualByMonth: Array.from({ length: 12 }, () => 0),
-            optimalByMonth: Array.from({ length: 12 }, () => 0),
-            availableBedsByMonth: Array.from({ length: 12 }, () => 0),
-            stayRecordCount: 0,
-            paymentRecordCount: 0,
-            isArchived: true,
-            isConsolidatedLegacy: false,
-            isUnitBlockedOff: false,
-            blockedOffBeds: 0,
-          };
-          applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
-          unitsByKey.set(newKey, acc);
-        }
-        roomIdToUnitKey.set(normalizedRoomId, newKey);
-        return newKey;
-      }
-
-      return null;
-    };
-
-    const yearPrefix = `${effectiveSelectedYear}-`;
-    const visibleMonthIndexSet = new Set(visibleMonthIndices);
-    const studentMonthUnitMap = new Map<string, string>();
-    const studentById = new Map(students.map((s) => [s.studentId, s]));
-
-    // 1. Allocate expected rent and tenant counts from stayHistory segments (clamped >= operation start)
-    for (const student of students) {
-      const billing = calculateResidentBilling(
-        student,
+    const { allUnitRows, unallocatedActualTotal } =
+      buildHostelCollectionMetrics({
+        rooms,
+        students,
         payments,
-        effectiveAsOfDate
-      );
-
-      for (const sb of billing.segments) {
-        const seg = sb.segment;
-        if (!DATE_REGEX.test(seg.startDate) || seg.startDate > effectiveAsOfDate) {
-          continue;
-        }
-        if (effectiveSelectedYear > currentYear) {
-          continue;
-        }
-
-        const activeYearMonths = sb.billedMonths.filter(
-          (ym) => ym.startsWith(yearPrefix) && ym >= effectiveOperationStartMonth
-        );
-        if (activeYearMonths.length === 0) {
-          continue;
-        }
-
-        const targetUnitKey = resolveOrCreateUnitKey(
-          seg.roomId || student.assignedRoomId,
-          seg.hostelLocation !== 'Unassigned'
-            ? seg.hostelLocation
-            : student.hostelLocation,
-          seg.standardRoomRate
-        );
-        if (!targetUnitKey) continue;
-        const unitAcc = unitsByKey.get(targetUnitKey);
-        if (!unitAcc) continue;
-
-        const segStartYM = seg.startDate.slice(0, 7);
-        const segFirstCharge =
-          typeof seg.firstMonthCharge === 'number'
-            ? roundMoney(Math.max(0, seg.firstMonthCharge))
-            : calculateFirstMonthDefaults(seg.startDate, seg.effectiveMonthlyFee)
-                .firstMonthCharge;
-
-        for (const ym of activeYearMonths) {
-          const mIdx = Number.parseInt(ym.slice(5, 7), 10) - 1;
-          if (mIdx < 0 || mIdx > 11) continue;
-
-          const monthExpected =
-            ym === segStartYM ? segFirstCharge : seg.effectiveMonthlyFee;
-          const segBeds =
-            seg.occupancyMode === 'Unassigned'
-              ? 0
-              : Math.max(1, Math.floor(Number(seg.bedsOccupied) || 1));
-          const prevBeds = unitAcc.tenantBedsByMonth[mIdx].get(student.studentId) ?? 0;
-          unitAcc.tenantBedsByMonth[mIdx].set(
-            student.studentId,
-            Math.max(prevBeds, segBeds)
-          );
-          unitAcc.expectedByMonth[mIdx] += monthExpected;
-          if (visibleMonthIndexSet.has(mIdx)) {
-            unitAcc.stayRecordCount += 1;
-          }
-          studentMonthUnitMap.set(`${student.studentId}::${ym}`, targetUnitKey);
-        }
-      }
-    }
-
-    // 2. Allocate actual Monthly Rent payments and Rent Refunds (+ Leniency Waivers) in effectiveSelectedYear (>= operation start)
-    let unallocatedActualTotal = 0;
-    for (const p of payments) {
-      const isRentPayment =
-        p.status === 'Paid' && p.paymentType === 'Monthly Rent';
-      const isRentRefund =
-        isSettledPaymentStatus(p.status) && p.paymentType === 'Rent Refund';
-
-      if (
-        (!isRentPayment && !isRentRefund) ||
-        !p.billingMonth?.startsWith(yearPrefix) ||
-        p.billingMonth < effectiveOperationStartMonth
-      ) {
-        continue;
-      }
-      const mIdx = Number.parseInt(p.billingMonth.slice(5, 7), 10) - 1;
-      if (mIdx < 0 || mIdx > 11) continue;
-
-      const student = studentById.get(p.studentId);
-      let unitKey: string | null =
-        studentMonthUnitMap.get(`${p.studentId}::${p.billingMonth}`) || null;
-
-      if (!unitKey) {
-        unitKey = resolveOrCreateUnitKey(
-          p.roomId || student?.assignedRoomId || '',
-          p.hostelLocation !== 'Unassigned'
-            ? p.hostelLocation
-            : student?.hostelLocation
-        );
-      }
-
-      if (isRentPayment) {
-        const payAmt = p.amount || 0;
-        if (unitKey && unitsByKey.has(unitKey)) {
-          const targetUnit = unitsByKey.get(unitKey)!;
-          targetUnit.actualByMonth[mIdx] += payAmt;
-          if (visibleMonthIndexSet.has(mIdx) && Math.abs(payAmt) > 0.0001) {
-            targetUnit.paymentRecordCount += 1;
-          }
-        } else {
-          unallocatedActualTotal += payAmt;
-        }
-      } else if (isRentRefund) {
-        const refundAmt = p.amount || 0;
-        const waivedAmt = getRentRefundWaivedAmount(p);
-        if (unitKey && unitsByKey.has(unitKey)) {
-          const targetUnit = unitsByKey.get(unitKey)!;
-          targetUnit.actualByMonth[mIdx] -= refundAmt;
-          if (waivedAmt > 0) {
-            targetUnit.expectedByMonth[mIdx] -= waivedAmt;
-          }
-          if (
-            visibleMonthIndexSet.has(mIdx) &&
-            (Math.abs(refundAmt) > 0.0001 || waivedAmt > 0.0001)
-          ) {
-            targetUnit.paymentRecordCount += 1;
-          }
-        } else {
-          unallocatedActualTotal -= refundAmt;
-        }
-      }
-    }
-
-    // 3. Convert accumulators into sorted UnitSummaryRow objects (omitting empty archived/legacy/blocked-off rows)
-    const allUnitRows: UnitSummaryRow[] = Array.from(unitsByKey.values())
-      .filter((acc) => {
-        if (!acc.isArchived && !acc.isConsolidatedLegacy && !acc.isUnitBlockedOff) {
-          return true;
-        }
-        const periodTenants = visibleMonthIndices.reduce(
-          (sum, idx) =>
-            sum +
-            Array.from(acc.tenantBedsByMonth[idx].values()).reduce(
-              (s, beds) => s + beds,
-              0
-            ),
-          0
-        );
-        const periodExpectedAbs = visibleMonthIndices.reduce(
-          (sum, idx) => sum + Math.max(0, roundMoney(acc.expectedByMonth[idx])),
-          0
-        );
-        const periodActualAbs = visibleMonthIndices.reduce(
-          (sum, idx) => sum + Math.max(0, roundMoney(acc.actualByMonth[idx])),
-          0
-        );
-        return (
-          periodTenants > 0 ||
-          acc.stayRecordCount > 0 ||
-          acc.paymentRecordCount > 0 ||
-          periodExpectedAbs > 0.009 ||
-          periodActualAbs > 0.009
-        );
-      })
-      .map((acc) => {
-        const months: MonthCellData[] = Array.from({ length: 12 }, (_, idx) => ({
-          tenantCount: Array.from(acc.tenantBedsByMonth[idx].values()).reduce(
-            (sum, beds) => sum + beds,
-            0
-          ),
-          expected: Math.max(0, roundMoney(acc.expectedByMonth[idx])),
-          actual: Math.max(0, roundMoney(acc.actualByMonth[idx])),
-          optimal: Math.max(0, roundMoney(acc.optimalByMonth[idx])),
-          availableBeds: Math.max(0, acc.availableBedsByMonth[idx]),
-        }));
-        const periodOptimalPotential = roundMoney(
-          visibleMonthIndices.reduce((sum, idx) => sum + months[idx].optimal, 0)
-        );
-        const periodExpected = roundMoney(
-          visibleMonthIndices.reduce((sum, idx) => sum + months[idx].expected, 0)
-        );
-        const periodActual = roundMoney(
-          visibleMonthIndices.reduce((sum, idx) => sum + months[idx].actual, 0)
-        );
-
-        const hasConfiguredBeds =
-          !acc.isConsolidatedLegacy || acc.configuredBedsCount > 0;
-        const rateList = Array.from(acc.observedRates).filter((r) => r >= 0);
-        const hasVaryingRates =
-          acc.isConsolidatedLegacy && rateList.length > 1;
-        const resolvedStandardRate =
-          acc.configuredBedsCount > 0
-            ? roundMoney(acc.optimalMonthlyRent / acc.configuredBedsCount)
-            : rateList.length > 0
-              ? roundMoney(
-                  rateList.reduce((sum, r) => sum + r, 0) / rateList.length
-                )
-              : acc.standardMonthlyRate;
-
-        return {
-          unitKey: acc.unitKey,
-          unitCode: acc.unitCode,
-          location: acc.location,
-          block: acc.block,
-          unitNo: acc.unitNo,
-          bedLabels: acc.bedLabels,
-          totalBeds: acc.totalBeds,
-          hasConfiguredBeds,
-          hasVaryingRates,
-          standardMonthlyRate: resolvedStandardRate,
-          optimalMonthlyRent: acc.optimalMonthlyRent,
-          months,
-          periodOptimalPotential,
-          periodExpected,
-          periodActual,
-          periodOutstanding: roundMoney(periodExpected - periodActual),
-          isArchived: acc.isArchived,
-          isConsolidatedLegacy: acc.isConsolidatedLegacy,
-          isUnitBlockedOff: acc.isUnitBlockedOff,
-          blockedOffBeds: acc.blockedOffBeds,
-          legacySourceCount: acc.legacySourceUnits.size,
-        };
-      })
-      .sort((a, b) => {
-        if (a.location !== b.location) {
-          return a.location.localeCompare(b.location);
-        }
-        if (Boolean(a.isConsolidatedLegacy) !== Boolean(b.isConsolidatedLegacy)) {
-          return a.isConsolidatedLegacy ? 1 : -1;
-        }
-        const blkCmp = a.block.localeCompare(b.block, undefined, { numeric: true });
-        if (blkCmp !== 0) return blkCmp;
-        const unitCmp = a.unitNo.localeCompare(b.unitNo, undefined, { numeric: true });
-        if (unitCmp !== 0) return unitCmp;
-        return a.unitCode.localeCompare(b.unitCode, undefined, { numeric: true });
+        targetMonths: yearMonths,
+        activeMonthIndices: visibleMonthIndices,
+        effectiveOperationStartMonth,
+        effectiveAsOfDate,
+        disallowFutureYear: effectiveSelectedYear > currentYear,
       });
 
     const jatiRows =
@@ -1010,7 +1128,7 @@ export function ReportsTab({
       nsqTotals,
       grandTotals,
       collectionRatePct,
-      unallocatedActualTotal: roundMoney(unallocatedActualTotal),
+      unallocatedActualTotal,
     };
   }, [
     rooms,
@@ -1084,6 +1202,7 @@ export function ReportsTab({
         unpaidMonthsSpan: unpaidSummary.spanLabel,
         unpaidMonthsBreakdown: unpaidSummary.compactBreakdown,
         outstandingBalance: billing.outstandingBalance,
+        monthlyLedger,
       });
     }
 
@@ -1536,27 +1655,61 @@ export function ReportsTab({
             ? 'Nilai_Square'
             : 'Unassigned';
 
-    // Section 1: Hostel Rental Collection & Occupancy Summary
-    const shortTitleMonths = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec',
-    ];
-    const activeOperatingMonthsText =
-      visibleMonthIndices.length === 0
-        ? `0 Months (${effectiveSelectedYear} Pre-Operation)`
-        : visibleMonthIndices.length === 1
-          ? `1 Month (${shortTitleMonths[visibleMonthIndices[0]]} ${effectiveSelectedYear})`
-          : `${visibleMonthIndices.length} Months (${shortTitleMonths[visibleMonthIndices[0]]} – ${shortTitleMonths[visibleMonthIndices[visibleMonthIndices.length - 1]]} ${effectiveSelectedYear})`;
+    const isCumulative = managementSummaryScope === 'cumulative';
+    const currentYM = todayISO.slice(0, 7);
+
+    const scopeMonths = isCumulative
+      ? enumerateMonthsISO(effectiveOperationStartMonth, currentYM)
+      : clampReportMonthIndices(
+          effectiveSelectedYear,
+          [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+          effectiveOperationStartMonth
+        ).map(
+          (mIdx) => `${effectiveSelectedYear}-${String(mIdx + 1).padStart(2, '0')}`
+        );
+
+    const startMonthShortLabel = formatMonthShortYear(
+      effectiveOperationStartMonth
+    );
+
+    let activeOperatingMonthsText = '';
+    let reportingScopeText = '';
+
+    if (isCumulative) {
+      if (scopeMonths.length === 0) {
+        activeOperatingMonthsText = `0 Months (Starts ${startMonthShortLabel})`;
+        reportingScopeText = `Overall Cumulative (Pre-Operation; Starts ${startMonthShortLabel})`;
+      } else {
+        const firstLabel = formatMonthShortYear(scopeMonths[0]);
+        const lastLabel = formatMonthShortYear(
+          scopeMonths[scopeMonths.length - 1]
+        );
+        activeOperatingMonthsText = `${scopeMonths.length} Month${scopeMonths.length === 1 ? '' : 's'} (${firstLabel} – ${lastLabel})`;
+        reportingScopeText = `Overall Cumulative (${firstLabel} – ${lastLabel})`;
+      }
+    } else if (scopeMonths.length === 0) {
+      activeOperatingMonthsText = `0 Months (${effectiveSelectedYear} Pre-Operation)`;
+      reportingScopeText = `Calendar Year ${effectiveSelectedYear} (Pre-Operation, 0 Months)`;
+    } else {
+      const firstIdx = Number.parseInt(scopeMonths[0].slice(5, 7), 10) - 1;
+      const lastIdx =
+        Number.parseInt(scopeMonths[scopeMonths.length - 1].slice(5, 7), 10) -
+        1;
+      const firstM = SHORT_TITLE_MONTHS[firstIdx] || '';
+      const lastM = SHORT_TITLE_MONTHS[lastIdx] || '';
+      activeOperatingMonthsText =
+        scopeMonths.length === 1
+          ? `1 Month (${firstM} ${effectiveSelectedYear})`
+          : `${scopeMonths.length} Months (${firstM} – ${lastM} ${effectiveSelectedYear})`;
+      reportingScopeText =
+        scopeMonths.length === 1
+          ? `Calendar Year ${effectiveSelectedYear} (${firstM} ${effectiveSelectedYear}, 1 Month)`
+          : `Calendar Year ${effectiveSelectedYear} (${firstM} – ${lastM} ${effectiveSelectedYear}, ${scopeMonths.length} Months)`;
+    }
+
+    const scopeSlug = isCumulative
+      ? 'Cumulative'
+      : `Year_${effectiveSelectedYear}`;
 
     const scopedRooms =
       activeManagementLocation === 'All'
@@ -1594,24 +1747,41 @@ export function ReportsTab({
     const occupancyPct =
       totalBeds > 0 ? Math.round((occupiedBeds / totalBeds) * 1000) / 10 : 0;
 
+    // Section 1: Hostel Rental Collection & Occupancy Summary
+    const scopeAsOfDate = isCumulative
+      ? todayISO
+      : effectiveSelectedYear < currentYear
+        ? `${effectiveSelectedYear}-12-31`
+        : effectiveSelectedYear === currentYear
+          ? todayISO
+          : `${effectiveSelectedYear}-01-01`;
+
+    const scopeIndices = scopeMonths.map((_, idx) => idx);
+    const { allUnitRows: scopeAllUnitRows } = buildHostelCollectionMetrics({
+      rooms,
+      students,
+      payments,
+      targetMonths: scopeMonths,
+      activeMonthIndices: scopeIndices,
+      effectiveOperationStartMonth,
+      effectiveAsOfDate: scopeAsOfDate,
+      disallowFutureYear: !isCumulative && effectiveSelectedYear > currentYear,
+    });
+
     const scopedUnitRows =
       activeManagementLocation === 'All'
-        ? collectionReport.allUnitRows
+        ? scopeAllUnitRows
         : activeManagementLocation === 'Unassigned'
           ? []
-          : collectionReport.allUnitRows.filter(
+          : scopeAllUnitRows.filter(
               (u) => u.location === activeManagementLocation
             );
     const scopedCollectionTotals = computeSectionTotals(
       scopedUnitRows,
-      visibleMonthIndices
+      scopeIndices
     );
 
-    const visibleMonthSet = new Set(
-      visibleMonthIndices.map(
-        (mIdx) => `${effectiveSelectedYear}-${String(mIdx + 1).padStart(2, '0')}`
-      )
-    );
+    const scopeMonthSet = new Set(scopeMonths);
     const studentLocationById = new Map(
       students.map((s) => [s.studentId, s.hostelLocation || 'Unassigned'])
     );
@@ -1624,7 +1794,7 @@ export function ReportsTab({
           ) {
             return false;
           }
-          if (!visibleMonthSet.has(p.billingMonth)) {
+          if (!scopeMonthSet.has(p.billingMonth)) {
             return false;
           }
           if (activeManagementLocation === 'All') {
@@ -1648,13 +1818,7 @@ export function ReportsTab({
           ) / 10
         : 0;
 
-    // Section 2: Cumulative Arrears Summary (by Resident Status & Check-Out Reason)
-    const scopedDefaulters = allDefaulters.filter((row) =>
-      activeManagementLocation === 'All'
-        ? true
-        : row.hostelLocation === activeManagementLocation
-    );
-
+    // Section 2: Arrears Summary (by Resident Status & Check-Out Reason)
     const calcSharePct = (amount: number, total: number): number =>
       total > 0.009 ? Math.round((amount / total) * 1000) / 10 : 0;
 
@@ -1672,9 +1836,32 @@ export function ReportsTab({
     let otherArrears = 0;
     let suspendedCount = 0;
     let suspendedArrears = 0;
+    let scopedDefaulterCount = 0;
 
-    for (const row of scopedDefaulters) {
-      const bal = row.outstandingBalance;
+    for (const row of allDefaulters) {
+      if (
+        activeManagementLocation !== 'All' &&
+        row.hostelLocation !== activeManagementLocation
+      ) {
+        continue;
+      }
+
+      const bal = roundMoney(
+        row.monthlyLedger
+          .filter(
+            (m) =>
+              !m.isAdvanceMonth &&
+              m.month >= effectiveOperationStartMonth &&
+              (isCumulative
+                ? scopeMonths.length > 0 && m.month <= currentYM
+                : scopeMonthSet.has(m.month))
+          )
+          .reduce((sum, m) => sum + (m.balance || 0), 0)
+      );
+
+      if (bal <= 0.009) continue;
+
+      scopedDefaulterCount += 1;
       if (row.student.status === 'Active') {
         activeCount += 1;
         activeArrears += bal;
@@ -1717,7 +1904,12 @@ export function ReportsTab({
       miaArrears + quitArrears + endedArrears + movingOutArrears + otherArrears
     );
 
-    const makeDefBucket = (key: string, label: string, count: number, raw: number) => {
+    const makeDefBucket = (
+      key: string,
+      label: string,
+      count: number,
+      raw: number
+    ) => {
       const arrears = roundMoney(raw);
       return {
         key,
@@ -1778,19 +1970,108 @@ export function ReportsTab({
     let totalRegFeePending = 0;
     let pendingRegFeeCount = 0;
 
+    const getPaymentYM = (p: Payment): string => {
+      if (DATE_REGEX.test(p.paymentDate)) return p.paymentDate.slice(0, 7);
+      if (MONTH_REGEX.test(p.billingMonth)) return p.billingMonth;
+      return '';
+    };
+    const isYMInSelectedYear = (ym: string): boolean =>
+      MONTH_REGEX.test(ym) &&
+      ym.startsWith(`${effectiveSelectedYear}-`) &&
+      ym >= effectiveOperationStartMonth;
+
     for (const student of scopedStudents) {
       const billing = calculateResidentBilling(student, payments);
       const disp = billing.depositDisposition as DepositDisposition;
 
-      if (billing.depositPaid > 0.009) {
-        if (disp === 'Forfeited') {
+      if (isCumulative) {
+        if (billing.depositPaid > 0.009) {
+          if (disp === 'Forfeited') {
+            totalDepositForfeited += billing.depositPaid;
+            forfeitedCount += 1;
+          } else if (disp === 'Refunded') {
+            totalDepositRefunded += billing.depositPaid;
+            refundedCount += 1;
+          } else {
+            totalDepositHeld += billing.depositPaid;
+            heldTotalCount += 1;
+            if (student.status === 'Checked-Out') {
+              checkedOutHeldCount += 1;
+            } else if (student.status === 'Active') {
+              activeHeldCount += 1;
+            } else {
+              suspendedHeldCount += 1;
+            }
+          }
+        }
+
+        if (billing.depositPending > 0.009) {
+          totalDepositPending += billing.depositPending;
+          pendingDepositCount += 1;
+        }
+
+        if (billing.registrationFeePaid > 0.009) {
+          totalRegFeePaid += billing.registrationFeePaid;
+          regFeePaidCount += 1;
+        }
+
+        if (billing.registrationFeePending > 0.009) {
+          totalRegFeePending += billing.registrationFeePending;
+          pendingRegFeeCount += 1;
+        }
+      } else {
+        const checkInYM = DATE_REGEX.test(student.checkInDate)
+          ? student.checkInDate.slice(0, 7)
+          : '';
+        const studentDepositPayments = payments.filter(
+          (p) => p.studentId === student.studentId && p.paymentType === 'Deposit'
+        );
+        const paidDepositPayments = studentDepositPayments.filter(
+          (p) => p.status === 'Paid'
+        );
+        const depositPaidInYear =
+          studentDepositPayments.length > 0
+            ? roundMoney(
+                paidDepositPayments
+                  .filter((p) => isYMInSelectedYear(getPaymentYM(p)))
+                  .reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+              )
+            : billing.depositPaid > 0.009 && isYMInSelectedYear(checkInYM)
+              ? billing.depositPaid
+              : 0;
+
+        const latestDepositPayYM =
+          paidDepositPayments.map(getPaymentYM).filter(Boolean).sort().pop() ||
+          '';
+        const dispYM = DATE_REGEX.test(billing.depositDispositionDate)
+          ? billing.depositDispositionDate.slice(0, 7)
+          : DATE_REGEX.test(student.checkOutDate || '')
+            ? (student.checkOutDate || '').slice(0, 7)
+            : latestDepositPayYM || checkInYM;
+
+        if (
+          disp === 'Forfeited' &&
+          billing.depositPaid > 0.009 &&
+          isYMInSelectedYear(dispYM)
+        ) {
           totalDepositForfeited += billing.depositPaid;
           forfeitedCount += 1;
-        } else if (disp === 'Refunded') {
+        } else if (
+          disp === 'Refunded' &&
+          billing.depositPaid > 0.009 &&
+          isYMInSelectedYear(dispYM)
+        ) {
           totalDepositRefunded += billing.depositPaid;
           refundedCount += 1;
-        } else {
-          totalDepositHeld += billing.depositPaid;
+        }
+
+        const wasDisposedByYearEnd =
+          (disp === 'Forfeited' || disp === 'Refunded') &&
+          MONTH_REGEX.test(dispYM) &&
+          dispYM <= `${effectiveSelectedYear}-12`;
+
+        if (depositPaidInYear > 0.009 && !wasDisposedByYearEnd) {
+          totalDepositHeld += depositPaidInYear;
           heldTotalCount += 1;
           if (student.status === 'Checked-Out') {
             checkedOutHeldCount += 1;
@@ -1800,21 +2081,44 @@ export function ReportsTab({
             suspendedHeldCount += 1;
           }
         }
-      }
 
-      if (billing.depositPending > 0.009) {
-        totalDepositPending += billing.depositPending;
-        pendingDepositCount += 1;
-      }
+        if (billing.depositPending > 0.009 && isYMInSelectedYear(checkInYM)) {
+          totalDepositPending += billing.depositPending;
+          pendingDepositCount += 1;
+        }
 
-      if (billing.registrationFeePaid > 0.009) {
-        totalRegFeePaid += billing.registrationFeePaid;
-        regFeePaidCount += 1;
-      }
+        const studentRegPayments = payments.filter(
+          (p) =>
+            p.studentId === student.studentId &&
+            p.paymentType === 'Registration Fee'
+        );
+        const regFeePaidInYear =
+          studentRegPayments.length > 0
+            ? roundMoney(
+                studentRegPayments
+                  .filter(
+                    (p) =>
+                      p.status === 'Paid' && isYMInSelectedYear(getPaymentYM(p))
+                  )
+                  .reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+              )
+            : billing.registrationFeePaid > 0.009 &&
+                isYMInSelectedYear(checkInYM)
+              ? billing.registrationFeePaid
+              : 0;
 
-      if (billing.registrationFeePending > 0.009) {
-        totalRegFeePending += billing.registrationFeePending;
-        pendingRegFeeCount += 1;
+        if (regFeePaidInYear > 0.009) {
+          totalRegFeePaid += regFeePaidInYear;
+          regFeePaidCount += 1;
+        }
+
+        if (
+          billing.registrationFeePending > 0.009 &&
+          isYMInSelectedYear(checkInYM)
+        ) {
+          totalRegFeePending += billing.registrationFeePending;
+          pendingRegFeeCount += 1;
+        }
       }
     }
 
@@ -1839,13 +2143,29 @@ export function ReportsTab({
       heldDetailParts.push(`${suspendedHeldCount} suspended`);
     }
 
+    const scopeShortTag = isCumulative
+      ? 'Overall Cumulative'
+      : `Year ${effectiveSelectedYear}`;
+
     return {
+      scope: managementSummaryScope,
+      isCumulative,
+      scopeShortTag,
+      scopeSlug,
+      reportingScopeText,
+      startMonthShortLabel,
       locationLabel,
       locationSlug,
       scopedResidentCount: scopedStudents.length,
+      section1OperatingBasis: isCumulative
+        ? `Cumulative operations (${effectiveOperationStartMonth} – ${currentYM})`
+        : `Calendar year ${effectiveSelectedYear} (starts ${effectiveOperationStartMonth})`,
+      section2Title: isCumulative
+        ? 'Section 2: Cumulative Arrears Summary (by Resident Status & Check-Out Reason)'
+        : `Section 2: ${effectiveSelectedYear} Arrears Summary (by Resident Status & Check-Out Reason)`,
       collection: {
         activeOperatingMonthsText,
-        activeMonthCount: visibleMonthIndices.length,
+        activeMonthCount: scopeMonths.length,
         occupiedBeds,
         totalBeds,
         occupancyPct,
@@ -1861,7 +2181,7 @@ export function ReportsTab({
         checkedOutRows: defCheckedOutRows,
         checkedOutSubtotal: defCheckedOutSubtotal,
         suspendedRow: defSuspendedRow,
-        grandTotalCount: scopedDefaulters.length,
+        grandTotalCount: scopedDefaulterCount,
         grandTotalArrears,
         grandTotalSharePct: grandTotalArrears > 0.009 ? 100 : 0,
       },
@@ -1870,7 +2190,9 @@ export function ReportsTab({
         heldTotalCount,
         activeHeldCount,
         checkedOutHeldCount,
-        heldBreakdownText: `${heldTotalCount} held (${heldDetailParts.join(', ')})`,
+        heldBreakdownText: isCumulative
+          ? `${heldTotalCount} held (${heldDetailParts.join(', ')})`
+          : `${heldTotalCount} held from ${effectiveSelectedYear} (${heldDetailParts.join(', ')})`,
         totalDepositForfeited: cleanDepositForfeited,
         forfeitedCount,
         totalDepositRefunded: cleanDepositRefunded,
@@ -1890,9 +2212,11 @@ export function ReportsTab({
     students,
     payments,
     activeManagementLocation,
-    collectionReport.allUnitRows,
-    visibleMonthIndices,
+    managementSummaryScope,
     effectiveSelectedYear,
+    effectiveOperationStartMonth,
+    currentYear,
+    todayISO,
   ]);
 
   const handleExportCollectionExcel = () => {

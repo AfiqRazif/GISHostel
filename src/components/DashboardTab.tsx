@@ -590,7 +590,7 @@ export function DashboardTab({
         {/* KPI 2: Expected Monthly Revenue */}
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-slate-500 text-xs font-medium">
-            <span>Expected Monthly Revenue</span>
+            <span>Expected Monthly Collection</span>
             <TrendingUp className="w-4 h-4 text-slate-400" />
           </div>
           <p className="font-display text-2xl font-bold text-slate-900 mt-2 font-mono tabular-nums">
@@ -630,10 +630,20 @@ export function DashboardTab({
           </p>
           <div className="text-xs text-slate-600 mt-1 tabular-nums space-y-0.5">
             <p>
-              Active: <strong className="text-slate-900">{formatRM(metrics.activeArrears)}</strong>
+              Active:{' '}
+              <strong className="text-slate-900">{formatRM(metrics.activeArrears)}</strong>{' '}
+              <span className="text-slate-500">
+                ({activeWatchlist.length}{' '}
+                {activeWatchlist.length === 1 ? 'student' : 'students'})
+              </span>
             </p>
             <p>
-              Alumni: <strong className="text-slate-900">{formatRM(metrics.alumniArrears)}</strong>
+              Checked out:{' '}
+              <strong className="text-slate-900">{formatRM(metrics.alumniArrears)}</strong>{' '}
+              <span className="text-slate-500">
+                ({checkedOutWatchlist.length}{' '}
+                {checkedOutWatchlist.length === 1 ? 'student' : 'students'})
+              </span>
             </p>
           </div>
         </div>

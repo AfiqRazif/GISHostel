@@ -423,8 +423,18 @@ export function RoomInventoryTab({
       );
       setFeedbackBanner(
         result.renamed
-          ? `Updated room ${editingRoom.roomId} to ${result.roomId}.`
-          : `Updated room ${result.roomId}.`
+          ? `Renamed bed ${editingRoom.roomId} → ${result.roomId} and automatically synced ${result.syncedStudentsCount} student profile${
+              result.syncedStudentsCount === 1 ? '' : 's'
+            } and ${result.syncedPaymentsCount} payment record${
+              result.syncedPaymentsCount === 1 ? '' : 's'
+            }.`
+          : result.syncedStudentsCount > 0 || result.syncedPaymentsCount > 0
+            ? `Updated room ${result.roomId} and synced ${result.syncedStudentsCount} student profile${
+                result.syncedStudentsCount === 1 ? '' : 's'
+              } and ${result.syncedPaymentsCount} payment record${
+                result.syncedPaymentsCount === 1 ? '' : 's'
+              }.`
+            : `Updated room ${result.roomId}.`
       );
       setEditingRoom(null);
     } catch (err) {
@@ -1603,6 +1613,12 @@ export function RoomInventoryTab({
                       Duplicate Room ID detected — choose a unique Block, Unit, or Bed Designation.
                     </p>
                   )}
+                  {!editHasDuplicateId &&
+                    editPreviewRoomId !== editingRoom.roomId && (
+                      <p className="mt-1.5 font-medium text-blue-900">
+                        Renaming this bed ID will automatically sync all linked student profiles and payment records.
+                      </p>
+                    )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

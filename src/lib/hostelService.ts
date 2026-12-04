@@ -857,11 +857,18 @@ export interface UpdateRoomDetailsInput {
   status: RoomStatus;
 }
 
+const ROOM_SYNC_BATCH_LIMIT = 400;
+
 export async function updateRoomDetails(
   room: Room,
   input: UpdateRoomDetailsInput,
   staffEmail: string
-): Promise<{ roomId: string; renamed: boolean }> {
+): Promise<{
+  roomId: string;
+  renamed: boolean;
+  syncedStudentsCount: number;
+  syncedPaymentsCount: number;
+}> {
   const email = assertStaffEmail(staffEmail);
   const block = input.block.trim().slice(0, FIELD_LIMITS.block.max);
   const unitNo = input.unitNo.trim().slice(0, FIELD_LIMITS.unitNo.max);
@@ -905,9 +912,11 @@ export async function updateRoomDetails(
   }
 
   const path = `rooms/${room.roomId}`;
+  const isRenamed = nextRoomId !== room.roomId;
+  const isLocationChanged = input.location !== room.location;
 
   try {
-    if (nextRoomId === room.roomId) {
+    if (!isRenamed && !isLocationChanged) {
       await updateDoc(doc(db, 'rooms', room.roomId), {
         location: input.location,
         block,
@@ -918,65 +927,330 @@ export async function updateRoomDetails(
         updatedBy: email,
         updatedAt: serverTimestamp(),
       });
-      return { roomId: nextRoomId, renamed: false };
+      return {
+        roomId: nextRoomId,
+        renamed: false,
+        syncedStudentsCount: 0,
+        syncedPaymentsCount: 0,
+      };
     }
 
     const nextRoomRef = doc(db, 'rooms', nextRoomId);
-    const existingNext = await getDoc(nextRoomRef);
-    if (existingNext.exists()) {
-      throw new Error(`Room ID "${nextRoomId}" already exists in inventory.`);
-    }
-
-    const batch = writeBatch(db);
-    batch.set(nextRoomRef, {
-      roomId: nextRoomId,
-      location: input.location,
-      block,
-      unitNo,
-      bedSlot,
-      monthlyRate: cleanRate,
-      status: input.status,
-      currentStudentId: room.currentStudentId ?? null,
-      currentStudentName: room.currentStudentName ?? null,
-      statusNote: room.statusNote ?? null,
-      exclusiveResidentId: room.exclusiveResidentId ?? null,
-      updatedBy: email,
-      updatedAt: serverTimestamp(),
-    });
-    batch.delete(doc(db, 'rooms', room.roomId));
-
-    if (room.currentStudentId) {
-      const studentRef = doc(db, 'students', room.currentStudentId);
-      const studentSnap = await getDoc(studentRef);
-      if (studentSnap.exists()) {
-        const sData = studentSnap.data() as Student;
-        const existingHistory = Array.isArray(sData.stayHistory)
-          ? sData.stayHistory.map((seg) =>
-              !seg.endDate && seg.roomId === room.roomId
-                ? { ...seg, roomId: nextRoomId, hostelLocation: input.location }
-                : seg
-            )
-          : undefined;
-        const studentUpdate: Record<string, unknown> = {
-          assignedRoomId: nextRoomId,
-          hostelLocation: input.location,
-          updatedBy: email,
-          updatedAt: serverTimestamp(),
-        };
-        if (existingHistory) {
-          studentUpdate.stayHistory = existingHistory;
-        }
-        batch.update(studentRef, studentUpdate);
+    if (isRenamed) {
+      const existingNext = await getDoc(nextRoomRef);
+      if (existingNext.exists()) {
+        throw new Error(`Room ID "${nextRoomId}" already exists in inventory.`);
       }
     }
 
-    await batch.commit();
-    return { roomId: nextRoomId, renamed: true };
+    const [studentsSnap, paymentsSnap] = await Promise.all([
+      getDocs(
+        query(collection(db, 'students'), where('assignedRoomId', '==', room.roomId))
+      ),
+      getDocs(
+        query(collection(db, 'payments'), where('roomId', '==', room.roomId))
+      ),
+    ]);
+
+    const studentDocsToUpdate = new Map<string, Student>();
+    studentsSnap.forEach((docSnap) => {
+      studentDocsToUpdate.set(docSnap.id, docSnap.data() as Student);
+    });
+    if (room.currentStudentId && !studentDocsToUpdate.has(room.currentStudentId)) {
+      const fallbackStuSnap = await getDoc(
+        doc(db, 'students', room.currentStudentId)
+      );
+      if (fallbackStuSnap.exists()) {
+        studentDocsToUpdate.set(
+          fallbackStuSnap.id,
+          fallbackStuSnap.data() as Student
+        );
+      }
+    }
+
+    let batch = writeBatch(db);
+    let opsInBatch = 0;
+
+    const flushBatchIfNeeded = async () => {
+      if (opsInBatch >= ROOM_SYNC_BATCH_LIMIT) {
+        await batch.commit();
+        batch = writeBatch(db);
+        opsInBatch = 0;
+      }
+    };
+
+    if (isRenamed) {
+      batch.set(nextRoomRef, {
+        roomId: nextRoomId,
+        location: input.location,
+        block,
+        unitNo,
+        bedSlot,
+        monthlyRate: cleanRate,
+        status: input.status,
+        currentStudentId: room.currentStudentId ?? null,
+        currentStudentName: room.currentStudentName ?? null,
+        statusNote: room.statusNote ?? null,
+        exclusiveResidentId: room.exclusiveResidentId ?? null,
+        updatedBy: email,
+        updatedAt: serverTimestamp(),
+      });
+      batch.delete(doc(db, 'rooms', room.roomId));
+      opsInBatch += 2;
+    } else {
+      batch.update(doc(db, 'rooms', room.roomId), {
+        location: input.location,
+        block,
+        unitNo,
+        bedSlot,
+        monthlyRate: cleanRate,
+        status: input.status,
+        updatedBy: email,
+        updatedAt: serverTimestamp(),
+      });
+      opsInBatch += 1;
+    }
+
+    for (const [studentId, sData] of studentDocsToUpdate.entries()) {
+      await flushBatchIfNeeded();
+      const existingHistory = Array.isArray(sData.stayHistory)
+        ? sData.stayHistory.map((seg) =>
+            seg.roomId === room.roomId
+              ? { ...seg, roomId: nextRoomId, hostelLocation: input.location }
+              : seg
+          )
+        : undefined;
+      const studentUpdate: Record<string, unknown> = {
+        assignedRoomId: nextRoomId,
+        hostelLocation: input.location,
+        updatedBy: email,
+        updatedAt: serverTimestamp(),
+      };
+      if (existingHistory) {
+        studentUpdate.stayHistory = existingHistory;
+      }
+      batch.update(doc(db, 'students', studentId), studentUpdate);
+      opsInBatch += 1;
+    }
+
+    for (const paySnap of paymentsSnap.docs) {
+      await flushBatchIfNeeded();
+      batch.update(doc(db, 'payments', paySnap.id), {
+        roomId: nextRoomId,
+        hostelLocation: input.location,
+        updatedBy: email,
+        updatedAt: serverTimestamp(),
+      });
+      opsInBatch += 1;
+    }
+
+    if (opsInBatch > 0) {
+      await batch.commit();
+    }
+
+    return {
+      roomId: nextRoomId,
+      renamed: isRenamed,
+      syncedStudentsCount: studentDocsToUpdate.size,
+      syncedPaymentsCount: paymentsSnap.size,
+    };
   } catch (error) {
     if (error instanceof Error && error.message.includes('already exists')) {
       throw error;
     }
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function remapOrphanRoomId(
+  oldRoomId: string,
+  targetRoomId: string,
+  updatedBy: string
+): Promise<{
+  oldRoomId: string;
+  targetRoomId: string;
+  updatedStudentsCount: number;
+  updatedPaymentsCount: number;
+  occupancyRefreshed: boolean;
+}> {
+  const email = assertStaffEmail(updatedBy);
+  const cleanOld = (oldRoomId || '').trim();
+  const cleanTarget = (targetRoomId || '').trim();
+
+  if (!cleanOld || !cleanTarget) {
+    throw new Error('Both unmatched Room ID and valid target Bed ID are required.');
+  }
+  if (cleanOld === cleanTarget) {
+    throw new Error('Target Bed ID must be different from the unmatched Room ID.');
+  }
+
+  const targetRoomRef = doc(db, 'rooms', cleanTarget);
+  try {
+    const targetRoomSnap = await getDoc(targetRoomRef);
+    if (!targetRoomSnap.exists()) {
+      throw new Error(`Target bed "${cleanTarget}" does not exist in Room Inventory.`);
+    }
+    const targetRoom = targetRoomSnap.data() as Room;
+
+    const [studentsSnap, paymentsSnap] = await Promise.all([
+      getDocs(
+        query(collection(db, 'students'), where('assignedRoomId', '==', cleanOld))
+      ),
+      getDocs(
+        query(collection(db, 'payments'), where('roomId', '==', cleanOld))
+      ),
+    ]);
+
+    const matchedStudents = studentsSnap.docs.map((docSnap) => ({
+      id: docSnap.id,
+      data: docSnap.data() as Student,
+    }));
+
+    const activeIncoming =
+      matchedStudents.find((item) => item.data.status === 'Active')?.data ?? null;
+
+    let roomOccupancyPayload: Record<string, unknown> | null = null;
+
+    if (activeIncoming) {
+      if (
+        targetRoom.status === 'Occupied' &&
+        targetRoom.currentStudentId &&
+        targetRoom.currentStudentId !== activeIncoming.studentId
+      ) {
+        const currentOccSnap = await getDoc(
+          doc(db, 'students', targetRoom.currentStudentId)
+        );
+        const currentOccData = currentOccSnap.exists()
+          ? (currentOccSnap.data() as Student)
+          : null;
+        if (
+          currentOccData &&
+          currentOccData.status === 'Active' &&
+          currentOccData.assignedRoomId === cleanTarget
+        ) {
+          throw new Error(
+            `Target bed "${cleanTarget}" is already occupied by Active resident ${currentOccData.fullName} (${currentOccData.studentId}). Choose a Vacant bed instead.`
+          );
+        }
+      }
+      if (
+        targetRoom.status === 'Reserved / Blocked' &&
+        targetRoom.exclusiveResidentId &&
+        targetRoom.exclusiveResidentId !== activeIncoming.studentId
+      ) {
+        throw new Error(
+          `Target bed "${cleanTarget}" is currently Reserved / Blocked for ${targetRoom.exclusiveResidentId}. Choose a Vacant bed instead.`
+        );
+      }
+
+      roomOccupancyPayload = {
+        status: 'Occupied',
+        currentStudentId: activeIncoming.studentId,
+        currentStudentName: activeIncoming.fullName.slice(
+          0,
+          FIELD_LIMITS.fullName.max
+        ),
+        statusNote: null,
+        exclusiveResidentId: null,
+        updatedBy: email,
+        updatedAt: serverTimestamp(),
+      };
+    } else if (targetRoom.status !== 'Occupied' || !targetRoom.currentStudentId) {
+      const existingTargetStudentsSnap = await getDocs(
+        query(collection(db, 'students'), where('assignedRoomId', '==', cleanTarget))
+      );
+      const activeOnTarget = existingTargetStudentsSnap.docs
+        .map((d) => d.data() as Student)
+        .find((st) => st.status === 'Active');
+
+      if (activeOnTarget) {
+        roomOccupancyPayload = {
+          status: 'Occupied',
+          currentStudentId: activeOnTarget.studentId,
+          currentStudentName: activeOnTarget.fullName.slice(
+            0,
+            FIELD_LIMITS.fullName.max
+          ),
+          statusNote: null,
+          exclusiveResidentId: null,
+          updatedBy: email,
+          updatedAt: serverTimestamp(),
+        };
+      }
+    }
+
+    let batch = writeBatch(db);
+    let opsInBatch = 0;
+
+    const flushBatchIfNeeded = async () => {
+      if (opsInBatch >= ROOM_SYNC_BATCH_LIMIT) {
+        await batch.commit();
+        batch = writeBatch(db);
+        opsInBatch = 0;
+      }
+    };
+
+    if (roomOccupancyPayload) {
+      batch.update(targetRoomRef, roomOccupancyPayload);
+      opsInBatch += 1;
+    }
+
+    for (const { id: studentId, data: sData } of matchedStudents) {
+      await flushBatchIfNeeded();
+      const updatedHistory = Array.isArray(sData.stayHistory)
+        ? sData.stayHistory.map((seg) =>
+            seg.roomId === cleanOld
+              ? { ...seg, roomId: cleanTarget, hostelLocation: targetRoom.location }
+              : seg
+          )
+        : undefined;
+      const studentUpdate: Record<string, unknown> = {
+        assignedRoomId: cleanTarget,
+        hostelLocation: targetRoom.location,
+        updatedBy: email,
+        updatedAt: serverTimestamp(),
+      };
+      if (updatedHistory) {
+        studentUpdate.stayHistory = updatedHistory;
+      }
+      batch.update(doc(db, 'students', studentId), studentUpdate);
+      opsInBatch += 1;
+    }
+
+    for (const paySnap of paymentsSnap.docs) {
+      await flushBatchIfNeeded();
+      batch.update(doc(db, 'payments', paySnap.id), {
+        roomId: cleanTarget,
+        hostelLocation: targetRoom.location,
+        updatedBy: email,
+        updatedAt: serverTimestamp(),
+      });
+      opsInBatch += 1;
+    }
+
+    if (opsInBatch > 0) {
+      await batch.commit();
+    }
+
+    return {
+      oldRoomId: cleanOld,
+      targetRoomId: cleanTarget,
+      updatedStudentsCount: matchedStudents.length,
+      updatedPaymentsCount: paymentsSnap.size,
+      occupancyRefreshed: Boolean(roomOccupancyPayload),
+    };
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('does not exist') ||
+        error.message.includes('already occupied') ||
+        error.message.includes('Reserved / Blocked') ||
+        error.message.includes('required') ||
+        error.message.includes('different'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `rooms/${cleanTarget}`);
   }
 }
 

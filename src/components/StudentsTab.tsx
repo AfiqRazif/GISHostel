@@ -88,6 +88,7 @@ import {
   getStudentMonthlyLedger,
   getUnitAvailabilityForRoom,
   registerStudent,
+  remapOrphanRoomId,
   saveStudentStayHistory,
   transferStudentRoom,
   updateCheckedOutDepositDisposition,
@@ -358,6 +359,9 @@ export function StudentsTab({
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+  const [remapTargets, setRemapTargets] = useState<Record<string, string>>({});
+  const [remappingRoomId, setRemappingRoomId] = useState<string | null>(null);
+  const [remapError, setRemapError] = useState<string | null>(null);
 
   useEffect(() => {
     if (openDepositClearanceNonce && openDepositClearanceNonce > 0) {
@@ -716,6 +720,109 @@ export function StudentsTab({
       return sum + (b?.outstandingBalance ?? 0);
     }, 0);
   }, [filteredStudents, billingByStudentId]);
+
+  const validRoomIdSet = useMemo(
+    () => new Set(rooms.map((r) => r.roomId)),
+    [rooms]
+  );
+
+  const unmatchedRoomEntries = useMemo(() => {
+    if (loading) return [];
+    const studentById = new Map(students.map((s) => [s.studentId, s]));
+    const map = new Map<
+      string,
+      {
+        roomId: string;
+        assignedStudents: Student[];
+        paymentLinkedStudents: Array<{
+          studentId: string;
+          fullName: string;
+          status: StudentStatus;
+        }>;
+        paymentCount: number;
+      }
+    >();
+
+    const ensureEntry = (rid: string) => {
+      let entry = map.get(rid);
+      if (!entry) {
+        entry = {
+          roomId: rid,
+          assignedStudents: [],
+          paymentLinkedStudents: [],
+          paymentCount: 0,
+        };
+        map.set(rid, entry);
+      }
+      return entry;
+    };
+
+    for (const s of students) {
+      const rid = (s.assignedRoomId || '').trim();
+      if (!rid || validRoomIdSet.has(rid)) continue;
+      const entry = ensureEntry(rid);
+      if (!entry.assignedStudents.some((st) => st.studentId === s.studentId)) {
+        entry.assignedStudents.push(s);
+      }
+    }
+
+    for (const p of payments) {
+      const rid = (p.roomId || '').trim();
+      if (!rid || validRoomIdSet.has(rid)) continue;
+      const entry = ensureEntry(rid);
+      entry.paymentCount += 1;
+      const linkedStu = studentById.get(p.studentId);
+      const alreadyAssigned = entry.assignedStudents.some(
+        (st) => st.studentId === p.studentId
+      );
+      const alreadyPaymentLinked = entry.paymentLinkedStudents.some(
+        (st) => st.studentId === p.studentId
+      );
+      if (!alreadyAssigned && !alreadyPaymentLinked) {
+        entry.paymentLinkedStudents.push({
+          studentId: p.studentId,
+          fullName: linkedStu?.fullName || p.studentName || p.studentId,
+          status: linkedStu?.status || 'Checked-Out',
+        });
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) =>
+      a.roomId.localeCompare(b.roomId)
+    );
+  }, [loading, students, payments, validRoomIdSet]);
+
+  const handleRemapOrphanRoom = async (oldRoomId: string) => {
+    if (isViewer) return;
+    const targetRoomId = (remapTargets[oldRoomId] || '').trim();
+    if (!targetRoomId) {
+      setRemapError(`Please select a valid bed ID to remap "${oldRoomId}".`);
+      return;
+    }
+    setRemappingRoomId(oldRoomId);
+    setRemapError(null);
+    try {
+      const res = await remapOrphanRoomId(oldRoomId, targetRoomId, staffEmail);
+      setRemapTargets((prev) => {
+        const next = { ...prev };
+        delete next[oldRoomId];
+        return next;
+      });
+      setFeedbackBanner(
+        `Remapped "${res.oldRoomId}" → "${res.targetRoomId}": updated ${res.updatedStudentsCount} student profile${
+          res.updatedStudentsCount === 1 ? '' : 's'
+        } and ${res.updatedPaymentsCount} payment record${
+          res.updatedPaymentsCount === 1 ? '' : 's'
+        }${res.occupancyRefreshed ? ' (bed occupancy refreshed)' : ''}.`
+      );
+    } catch (err) {
+      setRemapError(
+        err instanceof Error ? err.message : `Failed to remap "${oldRoomId}".`
+      );
+    } finally {
+      setRemappingRoomId(null);
+    }
+  };
 
   const depositClearanceRecords = useMemo(() => {
     return students
@@ -2387,6 +2494,142 @@ export function StudentsTab({
         </div>
       )}
 
+      {!loading && !isViewer && unmatchedRoomEntries.length > 0 && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 text-xs text-amber-950 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold text-amber-950">
+                  Unmatched Room ID{unmatchedRoomEntries.length === 1 ? '' : 's'} Detected ({unmatchedRoomEntries.length})
+                </p>
+                <p className="text-[11px] text-amber-800 mt-0.5">
+                  These Room IDs appear on resident profiles or payment records but do not exist in Room Inventory. Select the valid bed and click{' '}
+                  <strong>Fix &amp; Sync</strong> to update all linked records.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {remapError && (
+            <div className="bg-red-50 border border-red-200 text-red-800 rounded-lg px-3 py-2 flex items-center justify-between gap-3">
+              <span>{remapError}</span>
+              <button
+                type="button"
+                onClick={() => setRemapError(null)}
+                className="text-red-700 hover:text-red-900 cursor-pointer"
+                aria-label="Dismiss remap error"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <div className="divide-y divide-amber-200/80 bg-white/80 border border-amber-200 rounded-lg">
+            {unmatchedRoomEntries.map((entry) => {
+              const linkedList =
+                entry.assignedStudents.length > 0
+                  ? entry.assignedStudents.map((s) => ({
+                      studentId: s.studentId,
+                      fullName: s.fullName,
+                      status: s.status,
+                      fromPaymentOnly: false,
+                    }))
+                  : entry.paymentLinkedStudents.map((s) => ({
+                      studentId: s.studentId,
+                      fullName: s.fullName,
+                      status: s.status,
+                      fromPaymentOnly: true,
+                    }));
+              const selectedTarget = remapTargets[entry.roomId] || '';
+              const isBusy = remappingRoomId === entry.roomId;
+
+              return (
+                <div
+                  key={entry.roomId}
+                  className="px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="font-mono font-semibold text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300">
+                      {entry.roomId}
+                    </span>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {linkedList.length > 0 ? (
+                        linkedList.map((stu) => (
+                          <span
+                            key={stu.studentId}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-800"
+                          >
+                            {stu.fromPaymentOnly && (
+                              <span className="text-slate-400">Payment:</span>
+                            )}
+                            <span className="font-semibold">{stu.fullName}</span>
+                            <span className="font-mono text-slate-500">
+                              ({stu.studentId})
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.25 rounded text-[10px] font-semibold border ${
+                                stu.status === 'Active'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : 'bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              {stu.status}
+                            </span>
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-[11px] text-slate-500 italic">
+                          No resident profile linked
+                        </span>
+                      )}
+                    </div>
+
+                    <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium tabular-nums whitespace-nowrap">
+                      {entry.paymentCount} payment{entry.paymentCount === 1 ? '' : 's'}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      value={selectedTarget}
+                      disabled={remappingRoomId !== null}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setRemapError(null);
+                        setRemapTargets((prev) => ({
+                          ...prev,
+                          [entry.roomId]: val,
+                        }));
+                      }}
+                      aria-label={`Remap ${entry.roomId} to Valid Bed`}
+                      className="px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-900 min-w-[220px]"
+                    >
+                      <option value="">Remap to Valid Bed...</option>
+                      {allRoomsSorted.map((r) => (
+                        <option key={r.roomId} value={r.roomId}>
+                          {r.roomId} ({r.location === 'Apartment Desa Jati 2' ? 'DJ2' : 'NSQ'} · {r.status}
+                          {r.currentStudentName ? ` — ${r.currentStudentName}` : ''})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={remappingRoomId !== null || !selectedTarget}
+                      onClick={() => void handleRemapOrphanRoom(entry.roomId)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <span>{isBusy ? 'Syncing...' : 'Fix & Sync'}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Sub-View Switcher: All Residents vs Deposit Clearance Queue */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex items-center gap-1.5 bg-white border border-slate-200 rounded-xl p-1">
@@ -2747,6 +2990,12 @@ export function StudentsTab({
                               <p className="font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
                                 {st.assignedRoomId}
                               </p>
+                              {rooms.length > 0 &&
+                                !validRoomIdSet.has(st.assignedRoomId.trim()) && (
+                                  <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-300 whitespace-nowrap">
+                                    Not in Inventory
+                                  </span>
+                                )}
                               {billing.bedsOccupied > 1 && (
                                 <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-blue-50 text-blue-900 border border-blue-200 tabular-nums whitespace-nowrap">
                                   {billing.bedsOccupied} Beds

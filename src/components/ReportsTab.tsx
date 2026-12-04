@@ -13,6 +13,8 @@ import {
 import {
   calculateFirstMonthDefaults,
   calculateResidentBilling,
+  CHECK_OUT_REASONS,
+  CheckOutReason,
   DATE_REGEX,
   DepositDisposition,
   formatRM,
@@ -253,6 +255,9 @@ export function ReportsTab({
   >('All');
   const [defaulterStatus, setDefaulterStatus] =
     useState<DefaulterStatusFilter>('All');
+  const [defaulterCheckOutReason, setDefaulterCheckOutReason] = useState<
+    'All' | CheckOutReason
+  >('All');
   const [defaulterSeverity, setDefaulterSeverity] = useState<
     'All' | SeverityTier
   >('All');
@@ -830,6 +835,19 @@ export function ReportsTab({
         if (defaulterStatus === 'All') return true;
         return row.student.status === defaulterStatus;
       })
+      .filter((row) => {
+        if (
+          defaulterStatus !== 'Active' &&
+          defaulterCheckOutReason !== 'All'
+        ) {
+          return (
+            row.student.status === 'Checked-Out' &&
+            resolveCheckOutReason(row.student.checkOutReason) ===
+              defaulterCheckOutReason
+          );
+        }
+        return true;
+      })
       .filter((row) =>
         defaulterSeverity === 'All' ? true : row.severity === defaulterSeverity
       )
@@ -837,7 +855,48 @@ export function ReportsTab({
         ...row,
         rank: idx + 1,
       }));
-  }, [allDefaulters, defaulterLocation, defaulterStatus, defaulterSeverity]);
+  }, [
+    allDefaulters,
+    defaulterLocation,
+    defaulterStatus,
+    defaulterCheckOutReason,
+    defaulterSeverity,
+  ]);
+
+  const defaulterFilterSummaryText = useMemo(() => {
+    const locLabel =
+      defaulterLocation === 'All'
+        ? 'All Locations'
+        : defaulterLocation === 'Nilai Square'
+          ? 'Nilai Square (NSQ)'
+          : defaulterLocation;
+    const statusLabel =
+      defaulterStatus === 'All'
+        ? 'All Defaulters'
+        : defaulterStatus === 'Active'
+          ? 'Active Residents Only'
+          : 'Checked-Out Only';
+    const parts = [locLabel, statusLabel];
+    if (defaulterStatus !== 'Active') {
+      const reasonMeta = CHECK_OUT_REASONS.find(
+        (r) => r.value === defaulterCheckOutReason
+      );
+      parts.push(
+        defaulterCheckOutReason === 'All'
+          ? 'Check-Out Reason: All Reasons'
+          : `Check-Out Reason: ${reasonMeta?.shortLabel || defaulterCheckOutReason}`
+      );
+    }
+    if (defaulterSeverity !== 'All') {
+      parts.push(`Severity: ${defaulterSeverity}`);
+    }
+    return parts.join(' · ');
+  }, [
+    defaulterLocation,
+    defaulterStatus,
+    defaulterCheckOutReason,
+    defaulterSeverity,
+  ]);
 
   const defaulterStats = useMemo(() => {
     let criticalCount = 0;
@@ -964,15 +1023,61 @@ export function ReportsTab({
     const refundedDepositRows = filteredRows.filter(
       (r) => r.depositDisposition === 'Refunded' && r.depositPaid > 0.009
     );
+    const pendingClearanceAndBalanceRows = filteredRows
+      .filter(
+        (r) =>
+          (r.student.status === 'Checked-Out' &&
+            r.depositPaid > 0.009 &&
+            r.depositDisposition === 'Held') ||
+          r.hasPending
+      )
+      .sort((a, b) => {
+        const aHeldReview =
+          a.student.status === 'Checked-Out' &&
+          a.depositPaid > 0.009 &&
+          a.depositDisposition === 'Held'
+            ? 1
+            : 0;
+        const bHeldReview =
+          b.student.status === 'Checked-Out' &&
+          b.depositPaid > 0.009 &&
+          b.depositDisposition === 'Held'
+            ? 1
+            : 0;
+        if (aHeldReview !== bHeldReview) return bHeldReview - aHeldReview;
+        const balDiff = b.totalUpfrontPending - a.totalUpfrontPending;
+        if (Math.abs(balDiff) > 0.005) return balDiff;
+        return a.student.fullName.localeCompare(b.student.fullName);
+      });
+
+    const checkedOutHeldClearanceCount = pendingClearanceAndBalanceRows.filter(
+      (r) =>
+        r.student.status === 'Checked-Out' &&
+        r.depositPaid > 0.009 &&
+        r.depositDisposition === 'Held'
+    ).length;
+    const checkedOutHeldClearanceRM = roundMoney(
+      pendingClearanceAndBalanceRows
+        .filter(
+          (r) =>
+            r.student.status === 'Checked-Out' &&
+            r.depositPaid > 0.009 &&
+            r.depositDisposition === 'Held'
+        )
+        .reduce((sum, r) => sum + r.depositPaid, 0)
+    );
 
     return {
       allPendingCount,
       rows: filteredRows,
       forfeitedDepositRows,
       refundedDepositRows,
+      pendingClearanceAndBalanceRows,
       totals: {
         residentCount: filteredRows.length,
         pendingResidentsCount,
+        checkedOutHeldClearanceCount,
+        checkedOutHeldClearanceRM,
         totalExpectedDeposit: roundMoney(totalExpectedDeposit),
         totalDepositPaid: roundMoney(totalDepositPaid),
         totalDepositPending: roundMoney(totalDepositPending),
@@ -1218,6 +1323,38 @@ export function ReportsTab({
     }));
 
     const ws = XLSX.utils.json_to_sheet(rows);
+    const totalExpectedSum = roundMoney(
+      filteredDefaulters.reduce((sum, r) => sum + r.totalExpected, 0)
+    );
+    const totalPaidSum = roundMoney(
+      filteredDefaulters.reduce((sum, r) => sum + r.totalPaid, 0)
+    );
+    XLSX.utils.sheet_add_aoa(
+      ws,
+      [
+        [
+          `GRAND TOTAL OUTSTANDING (${defaulterStats.totalCount} resident${defaulterStats.totalCount === 1 ? '' : 's'})`,
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          totalExpectedSum,
+          totalPaidSum,
+          '',
+          defaulterStats.totalRecoverableArrears,
+        ],
+      ],
+      { origin: -1 }
+    );
     ws['!cols'] = [
       { wch: 10 },
       { wch: 12 },
@@ -1240,21 +1377,35 @@ export function ReportsTab({
     ];
     XLSX.utils.book_append_sheet(wb, ws, 'Outstanding Defaulters');
 
+    const statusFilterLabel =
+      defaulterStatus === 'All'
+        ? 'All Defaulters'
+        : defaulterStatus === 'Active'
+          ? 'Active Residents Only'
+          : 'Checked-Out Only';
+    const checkOutReasonLabel =
+      defaulterStatus === 'Active'
+        ? 'N/A (Active Residents Only)'
+        : defaulterCheckOutReason === 'All'
+          ? 'All Reasons'
+          : defaulterCheckOutReason;
+
     const summaryWs = XLSX.utils.json_to_sheet([
       { Metric: 'Generated Date', Value: todayISO },
       { Metric: 'Location Filter', Value: defaulterLocation },
-      { Metric: 'Status Filter', Value: defaulterStatus },
+      { Metric: 'Resident Status Filter', Value: statusFilterLabel },
+      { Metric: 'Check-Out Reason Filter', Value: checkOutReasonLabel },
       { Metric: 'Severity Filter', Value: defaulterSeverity },
       { Metric: 'Total Defaulters Count', Value: defaulterStats.totalCount },
       { Metric: 'Critical Severity Count', Value: defaulterStats.criticalCount },
       { Metric: 'High Severity Count', Value: defaulterStats.highCount },
       { Metric: 'Moderate Severity Count', Value: defaulterStats.moderateCount },
       {
-        Metric: 'Total Recoverable Arrears (RM)',
+        Metric: 'Grand Total Outstanding (RM)',
         Value: defaulterStats.totalRecoverableArrears,
       },
     ]);
-    summaryWs['!cols'] = [{ wch: 32 }, { wch: 24 }];
+    summaryWs['!cols'] = [{ wch: 32 }, { wch: 28 }];
     XLSX.utils.book_append_sheet(wb, summaryWs, 'Defaulters Summary');
 
     XLSX.writeFile(wb, `gis-hostel-defaulters-report-${todayISO}.xlsx`);
@@ -1262,11 +1413,202 @@ export function ReportsTab({
 
   const handleExportUpfrontFeesExcel = () => {
     const wb = XLSX.utils.book_new();
+    const t = upfrontFeeReport.totals;
+
+    // Sheet 1: Upfront Fee Summary (KPIs)
+    const summaryWs = XLSX.utils.json_to_sheet([
+      { Metric: 'Generated Date', Value: todayISO },
+      { Metric: 'Location Filter', Value: upfrontLocation },
+      { Metric: 'Resident Status Filter', Value: upfrontStatus },
+      { Metric: 'Fee Filter', Value: upfrontFeeFilter },
+      { Metric: 'Residents Listed', Value: t.residentCount },
+      {
+        Metric: 'Refundable Deposits Held — Liability (RM)',
+        Value: t.totalDepositHeld,
+      },
+      {
+        Metric: 'Forfeited Deposits — GIS Revenue (RM)',
+        Value: t.totalDepositForfeited,
+      },
+      {
+        Metric: 'Refunded Deposits — Returned (RM)',
+        Value: t.totalDepositRefunded,
+      },
+      {
+        Metric: 'Hostel Registration Fees Collected — GIS Revenue (RM)',
+        Value: t.totalRegFeePaid,
+      },
+      {
+        Metric: 'Total Usable Non-Refundable GIS Funds (RM)',
+        Value: t.totalNonRefundableGisFunds,
+      },
+      { Metric: 'Total Expected Deposits (RM)', Value: t.totalExpectedDeposit },
+      { Metric: 'Total Deposits Paid (RM)', Value: t.totalDepositPaid },
+      { Metric: 'Total Deposits Pending (RM)', Value: t.totalDepositPending },
+      { Metric: 'Total Expected Reg. Fees (RM)', Value: t.totalExpectedRegFee },
+      { Metric: 'Total Reg. Fees Pending (RM)', Value: t.totalRegFeePending },
+      {
+        Metric: 'Checked-Out Deposits Awaiting Clearance (Count)',
+        Value: t.checkedOutHeldClearanceCount,
+      },
+      {
+        Metric: 'Checked-Out Deposits Awaiting Clearance (RM)',
+        Value: t.checkedOutHeldClearanceRM,
+      },
+      { Metric: 'Combined Unpaid Upfront Balances (RM)', Value: t.totalCombinedPending },
+    ]);
+    summaryWs['!cols'] = [{ wch: 48 }, { wch: 24 }];
+    XLSX.utils.book_append_sheet(wb, summaryWs, 'Upfront Fee Summary');
+
+    // Sheet 2: Table A — Forfeited Deposits (Usable by GIS)
+    const forfeitedAoa: Array<Array<string | number>> = [
+      [
+        'Student Name & ID',
+        'Unit',
+        'Check-Out Reason',
+        'Forfeited Amount (RM)',
+        'Date Forfeited',
+        'Forfeiture Notes',
+      ],
+      ...upfrontFeeReport.forfeitedDepositRows.map((r) => [
+        `${r.student.fullName} (${r.student.studentId})`,
+        `${r.unitCode} · ${r.hostelLocation}`,
+        resolveCheckOutReason(r.student.checkOutReason) || r.student.status,
+        r.depositPaid,
+        r.depositDispositionDate || '-',
+        r.depositDispositionNotes || '-',
+      ]),
+      [
+        `TOTAL FORFEITED DEPOSITS — USABLE BY GIS (${upfrontFeeReport.forfeitedDepositRows.length} resident${upfrontFeeReport.forfeitedDepositRows.length === 1 ? '' : 's'})`,
+        '',
+        '',
+        t.totalDepositForfeited,
+        '',
+        '',
+      ],
+    ];
+    const forfeitedWs = XLSX.utils.aoa_to_sheet(forfeitedAoa);
+    forfeitedWs['!cols'] = [
+      { wch: 34 },
+      { wch: 30 },
+      { wch: 22 },
+      { wch: 22 },
+      { wch: 16 },
+      { wch: 40 },
+    ];
+    XLSX.utils.book_append_sheet(wb, forfeitedWs, 'Forfeited Deposits');
+
+    // Sheet 3: Table B — Refunded Deposits (Returned to Students)
+    const refundedAoa: Array<Array<string | number>> = [
+      [
+        'Student Name & ID',
+        'Unit',
+        'Check-Out Reason',
+        'Refunded Amount (RM)',
+        'Refund Date',
+        'Refund Voucher / Approval Notes',
+      ],
+      ...upfrontFeeReport.refundedDepositRows.map((r) => [
+        `${r.student.fullName} (${r.student.studentId})`,
+        `${r.unitCode} · ${r.hostelLocation}`,
+        resolveCheckOutReason(r.student.checkOutReason) || r.student.status,
+        r.depositPaid,
+        r.depositDispositionDate || '-',
+        r.depositDispositionNotes || '-',
+      ]),
+      [
+        `TOTAL REFUNDED DEPOSITS (${upfrontFeeReport.refundedDepositRows.length} resident${upfrontFeeReport.refundedDepositRows.length === 1 ? '' : 's'})`,
+        '',
+        '',
+        t.totalDepositRefunded,
+        '',
+        '',
+      ],
+    ];
+    const refundedWs = XLSX.utils.aoa_to_sheet(refundedAoa);
+    refundedWs['!cols'] = [
+      { wch: 34 },
+      { wch: 30 },
+      { wch: 22 },
+      { wch: 22 },
+      { wch: 16 },
+      { wch: 40 },
+    ];
+    XLSX.utils.book_append_sheet(wb, refundedWs, 'Refunded Deposits');
+
+    // Sheet 4: Table C — Pending Deposit Clearance & Unpaid Upfront Balances
+    const pendingAoa: Array<Array<string | number>> = [
+      [
+        'Student Name & ID',
+        'Status / Check-Out Reason',
+        'Unit',
+        'Clearance / Balance Flag',
+        'Held Deposit Awaiting Clearance (RM)',
+        'Pending Deposit (RM)',
+        'Pending Reg. Fee (RM)',
+        'Total Unpaid Upfront (RM)',
+        'Notes',
+      ],
+      ...upfrontFeeReport.pendingClearanceAndBalanceRows.map((r) => {
+        const isCheckedOutHeld =
+          r.student.status === 'Checked-Out' &&
+          r.depositPaid > 0.009 &&
+          r.depositDisposition === 'Held';
+        const flags: string[] = [];
+        if (isCheckedOutHeld) flags.push('Deposit Clearance Pending (Held)');
+        if (r.hasPending) flags.push('Unpaid Deposit / Reg. Fee');
+        const reason =
+          r.student.status === 'Checked-Out'
+            ? resolveCheckOutReason(r.student.checkOutReason) || 'Checked-Out'
+            : r.student.status;
+        return [
+          `${r.student.fullName} (${r.student.studentId})`,
+          reason,
+          `${r.unitCode} · ${r.hostelLocation}`,
+          flags.join(' + '),
+          isCheckedOutHeld ? r.depositPaid : 0,
+          r.depositPending,
+          r.regFeePending,
+          r.totalUpfrontPending,
+          r.upfrontFeeNotes || r.student.checkOutNotes || '-',
+        ];
+      }),
+      [
+        `TOTAL PENDING CLEARANCE & UNPAID BALANCES (${upfrontFeeReport.pendingClearanceAndBalanceRows.length} resident${upfrontFeeReport.pendingClearanceAndBalanceRows.length === 1 ? '' : 's'})`,
+        '',
+        '',
+        '',
+        t.checkedOutHeldClearanceRM,
+        t.totalDepositPending,
+        t.totalRegFeePending,
+        t.totalCombinedPending,
+        '',
+      ],
+    ];
+    const pendingWs = XLSX.utils.aoa_to_sheet(pendingAoa);
+    pendingWs['!cols'] = [
+      { wch: 32 },
+      { wch: 22 },
+      { wch: 28 },
+      { wch: 32 },
+      { wch: 28 },
+      { wch: 18 },
+      { wch: 18 },
+      { wch: 22 },
+      { wch: 34 },
+    ];
+    XLSX.utils.book_append_sheet(wb, pendingWs, 'Pending Clearance & Bal');
+
+    // Sheet 5: Complete Resident Deposit & Reg Fee Schedule
     const detailRows = upfrontFeeReport.rows.map((r) => ({
       'Student / Resident ID': r.student.studentId,
       'Full Name': r.student.fullName,
       'Occupant Type': r.occupantType,
       Status: r.student.status,
+      'Check-Out Reason':
+        r.student.status === 'Checked-Out'
+          ? resolveCheckOutReason(r.student.checkOutReason) || '-'
+          : '-',
       'Unit / Bed': r.unitCode,
       'Hostel Location': r.hostelLocation,
       'Expected Deposit (RM)': r.expectedDeposit,
@@ -1295,6 +1637,7 @@ export function ReportsTab({
       { wch: 28 },
       { wch: 16 },
       { wch: 14 },
+      { wch: 20 },
       { wch: 18 },
       { wch: 24 },
       { wch: 18 },
@@ -1311,111 +1654,7 @@ export function ReportsTab({
       { wch: 20 },
       { wch: 34 },
     ];
-    XLSX.utils.book_append_sheet(wb, ws, 'Deposit & Reg Fee Details');
-
-    const t = upfrontFeeReport.totals;
-
-    // Sheet 2: Forfeited Deposits (Usable by GIS)
-    const forfeitedAoa: Array<Array<string | number>> = [
-      [
-        'Student Name & ID',
-        'Last Unit / Room',
-        'Deposit Amount Forfeited (RM)',
-        'Forfeiture Date',
-        'Forfeiture Reason / Notes',
-      ],
-      ...upfrontFeeReport.forfeitedDepositRows.map((r) => [
-        `${r.student.fullName} (${r.student.studentId})`,
-        `${r.unitCode} · ${r.hostelLocation}`,
-        r.depositPaid,
-        r.depositDispositionDate || '-',
-        r.depositDispositionNotes || '-',
-      ]),
-      [
-        `TOTAL DEPOSITS FORFEITED — USABLE BY GIS (${upfrontFeeReport.forfeitedDepositRows.length} resident${upfrontFeeReport.forfeitedDepositRows.length === 1 ? '' : 's'})`,
-        '',
-        t.totalDepositForfeited,
-        '',
-        '',
-      ],
-    ];
-    const forfeitedWs = XLSX.utils.aoa_to_sheet(forfeitedAoa);
-    forfeitedWs['!cols'] = [
-      { wch: 34 },
-      { wch: 30 },
-      { wch: 28 },
-      { wch: 16 },
-      { wch: 40 },
-    ];
-    XLSX.utils.book_append_sheet(wb, forfeitedWs, 'Forfeited Deposits');
-
-    // Sheet 3: Refunded Deposits (Returned to Students)
-    const refundedAoa: Array<Array<string | number>> = [
-      [
-        'Student Name & ID',
-        'Last Unit / Room',
-        'Deposit Amount Refunded (RM)',
-        'Refund Date',
-        'Refund Notes / Voucher Reference',
-      ],
-      ...upfrontFeeReport.refundedDepositRows.map((r) => [
-        `${r.student.fullName} (${r.student.studentId})`,
-        `${r.unitCode} · ${r.hostelLocation}`,
-        r.depositPaid,
-        r.depositDispositionDate || '-',
-        r.depositDispositionNotes || '-',
-      ]),
-      [
-        `TOTAL DEPOSITS REFUNDED (${upfrontFeeReport.refundedDepositRows.length} resident${upfrontFeeReport.refundedDepositRows.length === 1 ? '' : 's'})`,
-        '',
-        t.totalDepositRefunded,
-        '',
-        '',
-      ],
-    ];
-    const refundedWs = XLSX.utils.aoa_to_sheet(refundedAoa);
-    refundedWs['!cols'] = [
-      { wch: 34 },
-      { wch: 30 },
-      { wch: 28 },
-      { wch: 16 },
-      { wch: 40 },
-    ];
-    XLSX.utils.book_append_sheet(wb, refundedWs, 'Refunded Deposits');
-
-    const summaryWs = XLSX.utils.json_to_sheet([
-      { Metric: 'Generated Date', Value: todayISO },
-      { Metric: 'Location Filter', Value: upfrontLocation },
-      { Metric: 'Resident Status Filter', Value: upfrontStatus },
-      { Metric: 'Fee Filter', Value: upfrontFeeFilter },
-      { Metric: 'Residents Listed', Value: t.residentCount },
-      { Metric: 'Residents with Pending Fees', Value: t.pendingResidentsCount },
-      { Metric: 'Total Expected Deposits (RM)', Value: t.totalExpectedDeposit },
-      { Metric: 'Total Deposits Paid (RM)', Value: t.totalDepositPaid },
-      { Metric: 'Total Deposits Pending (RM)', Value: t.totalDepositPending },
-      {
-        Metric: 'Refundable Deposits Held — Liability (RM)',
-        Value: t.totalDepositHeld,
-      },
-      {
-        Metric: 'Forfeited Deposits — Usable by GIS (RM)',
-        Value: t.totalDepositForfeited,
-      },
-      {
-        Metric: 'Refunded Deposits — Returned (RM)',
-        Value: t.totalDepositRefunded,
-      },
-      { Metric: 'Total Expected Reg. Fees (RM)', Value: t.totalExpectedRegFee },
-      { Metric: 'Total Reg. Fees Paid (RM)', Value: t.totalRegFeePaid },
-      { Metric: 'Total Reg. Fees Pending (RM)', Value: t.totalRegFeePending },
-      { Metric: 'Combined Upfront Pending (RM)', Value: t.totalCombinedPending },
-      {
-        Metric: 'Total Non-Refundable Funds Usable by GIS (RM)',
-        Value: t.totalNonRefundableGisFunds,
-      },
-    ]);
-    summaryWs['!cols'] = [{ wch: 42 }, { wch: 24 }];
-    XLSX.utils.book_append_sheet(wb, summaryWs, 'Upfront Fee Summary');
+    XLSX.utils.book_append_sheet(wb, ws, 'Full Upfront Schedule');
 
     XLSX.writeFile(wb, `gis-deposit-regfee-summary-${todayISO}.xlsx`);
   };
@@ -1757,6 +1996,25 @@ export function ReportsTab({
                   ? 'STUDENT OUTSTANDING DEFAULTERS REPORT'
                   : 'DEPOSIT & HOSTEL REGISTRATION FEE SUMMARY'}
             </p>
+            {subView === 'defaulters' && (
+              <p className="font-sans font-medium text-slate-700">
+                Filter Scope: {defaulterFilterSummaryText}
+              </p>
+            )}
+            {subView === 'upfrontFees' && (
+              <p className="font-sans font-medium text-slate-700">
+                Scope: {upfrontLocation} · {upfrontStatus} ·{' '}
+                {upfrontFeeFilter === 'all'
+                  ? 'All Residents'
+                  : upfrontFeeFilter === 'pending'
+                    ? 'Pending Upfront Fees'
+                    : upfrontFeeFilter === 'settled'
+                      ? 'Settled / Waived'
+                      : upfrontFeeFilter === 'forfeited'
+                        ? 'Forfeited Deposits'
+                        : 'Refunded Deposits'}
+              </p>
+            )}
             <p>Printed: {todayISO}</p>
             <p>Generated by: {staffName || staffEmail}</p>
           </div>
@@ -1913,7 +2171,7 @@ export function ReportsTab({
           </div>
         ) : subView === 'defaulters' ? (
           <div className="pt-3 border-t border-slate-100 flex flex-col xl:flex-row xl:items-end justify-between gap-3">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1 max-w-3xl">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 flex-1 max-w-4xl">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Hostel Location
@@ -1938,18 +2196,49 @@ export function ReportsTab({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Student Status
+                  Resident Status
                 </label>
                 <select
                   value={defaulterStatus}
-                  onChange={(e) =>
-                    setDefaulterStatus(e.target.value as DefaulterStatusFilter)
-                  }
+                  onChange={(e) => {
+                    const nextStatus = e.target.value as DefaulterStatusFilter;
+                    setDefaulterStatus(nextStatus);
+                    if (nextStatus === 'Active') {
+                      setDefaulterCheckOutReason('All');
+                    }
+                  }}
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
                 >
-                  <option value="All">All Statuses</option>
-                  <option value="Active">Active Only</option>
+                  <option value="All">All Defaulters</option>
+                  <option value="Active">Active Residents Only</option>
                   <option value="Checked-Out">Checked-Out Only</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Check-Out Reason
+                </label>
+                <select
+                  value={
+                    defaulterStatus === 'Active'
+                      ? 'All'
+                      : defaulterCheckOutReason
+                  }
+                  disabled={defaulterStatus === 'Active'}
+                  onChange={(e) =>
+                    setDefaulterCheckOutReason(
+                      e.target.value as 'All' | CheckOutReason
+                    )
+                  }
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
+                >
+                  <option value="All">All Reasons</option>
+                  <option value="MIA">MIA</option>
+                  <option value="Quit Studies">Quit Studies</option>
+                  <option value="Ended Studies">Ended Studies</option>
+                  <option value="Active - Moving Out">Active - Moving Out</option>
+                  <option value="Other">Other</option>
                 </select>
               </div>
 
@@ -2283,7 +2572,7 @@ export function ReportsTab({
                   No Outstanding Defaulters Match Current Filters
                 </p>
                 <p className="text-xs text-slate-500">
-                  Adjust the Hostel Location, Student Status, or Severity Tier filters above to inspect other accounts.
+                  Adjust the Hostel Location, Resident Status, Check-Out Reason, or Severity Tier filters above to inspect other accounts.
                 </p>
               </div>
             ) : (
@@ -2377,12 +2666,12 @@ export function ReportsTab({
                           </td>
                           <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1 print:whitespace-normal">
                             <span
-                              className={`font-medium ${
+                              className={`inline-block px-2 py-0.5 text-[10px] font-semibold rounded border print:text-[9px] print:px-1 ${
                                 row.student.status === 'Active'
-                                  ? 'text-emerald-700'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                                   : row.student.status === 'Checked-Out'
-                                    ? 'text-slate-600'
-                                    : 'text-red-700'
+                                    ? 'bg-slate-100 text-slate-700 border-slate-300'
+                                    : 'bg-red-50 text-red-800 border-red-200'
                               }`}
                             >
                               {row.student.status}
@@ -2455,7 +2744,7 @@ export function ReportsTab({
                         colSpan={8}
                         className="px-3 py-2.5 text-right uppercase text-xs print:text-[10px] print:px-1.5 print:py-1"
                       >
-                        Totals ({defaulterStats.totalCount} resident
+                        Grand Total Outstanding ({defaulterStats.totalCount} resident
                         {defaulterStats.totalCount === 1 ? '' : 's'})
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-1.5 print:py-1">
@@ -2490,38 +2779,49 @@ export function ReportsTab({
       {subView === 'upfrontFees' && (
         <div className="space-y-5 print:space-y-3">
           {/* Summary KPI Strip */}
-          <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 print:border-slate-400 print:rounded-none print:p-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 print:grid-cols-4 print:gap-2">
-              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/70 print:p-2">
-                <p className="text-xs font-medium text-slate-500">
-                  Residents Listed
+          <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3.5 print:border-slate-400 print:rounded-none print:p-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 print:grid-cols-5 print:gap-2">
+              <div className="border border-blue-200 rounded-lg p-3.5 bg-white print:p-2">
+                <p className="text-xs font-medium text-blue-900">
+                  Refundable Deposits Held (Liability — RM)
                 </p>
-                <p className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1 print:text-sm">
-                  {upfrontFeeReport.totals.residentCount}
+                <p className="text-xl font-bold font-mono tabular-nums text-blue-900 mt-1 print:text-sm">
+                  {formatRM(upfrontFeeReport.totals.totalDepositHeld)}
                 </p>
-                <p className="text-[11px] text-amber-800 font-medium mt-0.5 print:text-[9px]">
-                  {upfrontFeeReport.totals.pendingResidentsCount} with pending upfront fees
+                <p className="text-[11px] text-slate-500 mt-0.5 print:text-[9px]">
+                  {upfrontFeeReport.totals.checkedOutHeldClearanceCount > 0
+                    ? `${upfrontFeeReport.totals.checkedOutHeldClearanceCount} checked-out (${formatRM(upfrontFeeReport.totals.checkedOutHeldClearanceRM)}) pending clearance`
+                    : 'Refundable upon resident checkout'}
                 </p>
               </div>
 
-              <div className="border border-blue-200 rounded-lg p-3.5 bg-blue-50/40 print:p-2">
-                <p className="text-xs font-medium text-blue-900">
-                  Deposits Collected / Expected
+              <div className="border border-amber-200 rounded-lg p-3.5 bg-amber-50/50 print:p-2">
+                <p className="text-xs font-medium text-amber-900">
+                  Forfeited Deposits (GIS Revenue — RM)
                 </p>
-                <p className="text-xl font-bold font-mono tabular-nums text-blue-900 mt-1 print:text-sm">
-                  {formatRM(upfrontFeeReport.totals.totalDepositPaid)}
+                <p className="text-xl font-bold font-mono tabular-nums text-amber-800 mt-1 print:text-sm">
+                  {formatRM(upfrontFeeReport.totals.totalDepositForfeited)}
                 </p>
-                <p className="text-[11px] text-slate-600 font-mono tabular-nums mt-0.5 print:text-[9px]">
-                  of {formatRM(upfrontFeeReport.totals.totalExpectedDeposit)} · Pending:{' '}
-                  <span className="font-semibold text-red-700">
-                    {formatRM(upfrontFeeReport.totals.totalDepositPending)}
-                  </span>
+                <p className="text-[11px] text-amber-800/80 mt-0.5 print:text-[9px]">
+                  {upfrontFeeReport.forfeitedDepositRows.length} forfeited deposit(s) retained by GIS
+                </p>
+              </div>
+
+              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/60 print:p-2">
+                <p className="text-xs font-medium text-slate-700">
+                  Refunded Deposits (Returned — RM)
+                </p>
+                <p className="text-xl font-bold font-mono tabular-nums text-slate-800 mt-1 print:text-sm">
+                  {formatRM(upfrontFeeReport.totals.totalDepositRefunded)}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5 print:text-[9px]">
+                  {upfrontFeeReport.refundedDepositRows.length} deposit(s) returned to residents
                 </p>
               </div>
 
               <div className="border border-teal-200 rounded-lg p-3.5 bg-teal-50/40 print:p-2">
                 <p className="text-xs font-medium text-teal-900">
-                  Reg. Fees Collected / Expected
+                  Hostel Registration Fees Collected (GIS Revenue — RM)
                 </p>
                 <p className="text-xl font-bold font-mono tabular-nums text-teal-800 mt-1 print:text-sm">
                   {formatRM(upfrontFeeReport.totals.totalRegFeePaid)}
@@ -2534,80 +2834,497 @@ export function ReportsTab({
                 </p>
               </div>
 
-              <div className="border border-red-200 rounded-lg p-3.5 bg-red-50/40 print:p-2">
-                <p className="text-xs font-medium text-red-900">
-                  Total Pending Upfront Fees
+              <div className="border-2 border-emerald-500 rounded-lg p-3.5 bg-emerald-50/80 shadow-xs print:p-2">
+                <p className="text-xs font-bold text-emerald-950">
+                  Total Usable Non-Refundable GIS Funds (RM)
                 </p>
-                <p
-                  className={`text-xl font-bold font-mono tabular-nums mt-1 print:text-sm ${
-                    upfrontFeeReport.totals.totalCombinedPending > 0.01
+                <p className="text-xl font-bold font-mono tabular-nums text-emerald-800 mt-1 print:text-sm">
+                  {formatRM(upfrontFeeReport.totals.totalNonRefundableGisFunds)}
+                </p>
+                <p className="text-[11px] text-emerald-800 font-medium mt-0.5 print:text-[9px]">
+                  Forfeited Deposits + Reg. Fees Collected
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs text-slate-600 tabular-nums print:text-[9px]">
+              <span>
+                Residents Listed:{' '}
+                <strong className="text-slate-900">
+                  {upfrontFeeReport.totals.residentCount}
+                </strong>
+              </span>
+              <span>
+                Deposits Collected / Expected:{' '}
+                <strong className="font-mono text-blue-900">
+                  {formatRM(upfrontFeeReport.totals.totalDepositPaid)}
+                </strong>{' '}
+                / {formatRM(upfrontFeeReport.totals.totalExpectedDeposit)}
+              </span>
+              <span>
+                Pending Deposit / Reg. Fee Balances:{' '}
+                <strong
+                  className={`font-mono ${
+                    upfrontFeeReport.totals.totalCombinedPending > 0.009
                       ? 'text-red-700'
                       : 'text-emerald-700'
                   }`}
                 >
                   {formatRM(upfrontFeeReport.totals.totalCombinedPending)}
-                </p>
-                <p className="text-[11px] text-slate-500 mt-0.5 print:text-[9px]">
-                  Deposit + Registration Fee balance
-                </p>
-              </div>
-
-              <div className="border border-blue-200 rounded-lg p-3.5 bg-white print:p-2">
-                <p className="text-xs font-medium text-blue-900">
-                  Refundable Deposits Held (Liability)
-                </p>
-                <p className="text-xl font-bold font-mono tabular-nums text-blue-900 mt-1 print:text-sm">
-                  {formatRM(upfrontFeeReport.totals.totalDepositHeld)}
-                </p>
-                <p className="text-[11px] text-slate-500 mt-0.5 print:text-[9px]">
-                  Refundable upon resident checkout
-                </p>
-              </div>
-
-              <div className="border border-amber-200 rounded-lg p-3.5 bg-amber-50/50 print:p-2">
-                <p className="text-xs font-medium text-amber-900">
-                  Forfeited Deposits (Usable by GIS)
-                </p>
-                <p className="text-xl font-bold font-mono tabular-nums text-amber-800 mt-1 print:text-sm">
-                  {formatRM(upfrontFeeReport.totals.totalDepositForfeited)}
-                </p>
-                <p className="text-[11px] text-amber-800/80 mt-0.5 print:text-[9px]">
-                  Rejected refunds retained as GIS fund
-                </p>
-              </div>
-
-              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/50 print:p-2">
-                <p className="text-xs font-medium text-slate-600">
-                  Refunded Deposits (Returned)
-                </p>
-                <p className="text-xl font-bold font-mono tabular-nums text-slate-700 mt-1 print:text-sm">
-                  {formatRM(upfrontFeeReport.totals.totalDepositRefunded)}
-                </p>
-                <p className="text-[11px] text-slate-500 mt-0.5 print:text-[9px]">
-                  Returned to checked-out residents
-                </p>
-              </div>
-
-              <div className="border border-emerald-300 rounded-lg p-3.5 bg-emerald-50/70 print:p-2">
-                <p className="text-xs font-semibold text-emerald-900">
-                  Total Non-Refundable Funds Usable by GIS
-                </p>
-                <p className="text-xl font-bold font-mono tabular-nums text-emerald-800 mt-1 print:text-sm">
-                  {formatRM(upfrontFeeReport.totals.totalNonRefundableGisFunds)}
-                </p>
-                <p className="text-[11px] text-emerald-800/80 mt-0.5 print:text-[9px]">
-                  Reg. Fees Collected + Forfeited Deposits
-                </p>
-              </div>
+                </strong>{' '}
+                ({upfrontFeeReport.totals.pendingResidentsCount} resident(s))
+              </span>
             </div>
           </section>
 
-          {/* Table A: Resident Deposit & Registration Fee Schedule */}
+          {/* Table A: Forfeited Deposits (Usable by GIS) */}
+          <section className="bg-white border border-amber-200 rounded-xl overflow-hidden print:border-slate-400 print:rounded-none print:overflow-visible">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-amber-200 bg-amber-50/60 flex items-center justify-between gap-4 flex-wrap print:px-2 print:py-1.5 print:bg-slate-100 print:border-slate-300">
+              <div>
+                <h3 className="font-display text-sm font-bold text-amber-950 tracking-wide uppercase print:text-xs print:text-slate-900">
+                  Table A — Forfeited Deposits (Usable by GIS)
+                </h3>
+                <p className="text-xs text-amber-900/80 mt-0.5 print:text-[10px] print:text-slate-600">
+                  Forfeited security deposits retained as non-refundable GIS funds ·{' '}
+                  {upfrontFeeReport.forfeitedDepositRows.length} resident(s)
+                </p>
+              </div>
+              <span className="text-xs font-mono font-bold tabular-nums text-amber-900 print:text-[10px] print:text-slate-900">
+                Total: {formatRM(upfrontFeeReport.totals.totalDepositForfeited)}
+              </span>
+            </div>
+
+            {upfrontFeeReport.forfeitedDepositRows.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500 print:p-3">
+                No forfeited deposits match the current filters.
+              </div>
+            ) : (
+              <div className="overflow-x-auto print:overflow-visible">
+                <table className="w-full text-left border-collapse text-xs print:text-[9px]">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase print:bg-slate-100">
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Student Name &amp; ID
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Unit
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Check-Out Reason
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
+                        Forfeited Amount (RM)
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Date Forfeited
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold min-w-[220px] print:px-1.5 print:py-1">
+                        Forfeiture Notes
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {upfrontFeeReport.forfeitedDepositRows.map((row) => {
+                      const reason = resolveCheckOutReason(
+                        row.student.checkOutReason
+                      );
+                      return (
+                        <tr
+                          key={row.student.studentId}
+                          className="hover:bg-amber-50/30 transition-colors"
+                        >
+                          <td className="px-3 py-2.5 print:px-1.5 print:py-1">
+                            <div className="font-semibold text-slate-900">
+                              {row.student.fullName}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500 print:text-[8px]">
+                              {row.student.studentId} · {row.student.status}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
+                            <div className="font-mono font-medium text-slate-900">
+                              {row.unitCode}
+                            </div>
+                            <div className="text-[11px] text-slate-500 print:text-[8px]">
+                              {row.hostelLocation === 'Nilai Square'
+                                ? 'Nilai Square (NSQ)'
+                                : row.hostelLocation}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
+                            {reason ? (
+                              <span
+                                className={`inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded border print:text-[8px] ${getCheckOutReasonBadgeStyle(
+                                  reason
+                                )}`}
+                              >
+                                {getCheckOutReasonShortLabel(reason)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-amber-900 whitespace-nowrap print:px-1.5 print:py-1">
+                            {formatRM(row.depositPaid)}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono tabular-nums text-slate-700 whitespace-nowrap print:px-1.5 print:py-1">
+                            {row.depositDispositionDate || '—'}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-700 print:px-1.5 print:py-1">
+                            {row.depositDispositionNotes || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-amber-50/70 border-t-2 border-amber-300 font-bold text-amber-950 print:bg-slate-100 print:border-slate-400 print:text-slate-900">
+                      <td
+                        colSpan={3}
+                        className="px-3 py-2.5 text-right uppercase text-xs print:px-1.5 print:py-1.5 print:text-[9px]"
+                      >
+                        Total Forfeited Deposits — Usable by GIS (RM)
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-1.5 print:py-1.5">
+                        {formatRM(upfrontFeeReport.totals.totalDepositForfeited)}
+                      </td>
+                      <td colSpan={2} className="px-3 py-2.5 print:px-1.5 print:py-1.5" />
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* Table B: Refunded Deposits (Returned to Students) */}
           <section className="bg-white border border-slate-200 rounded-xl overflow-hidden print:border-slate-400 print:rounded-none print:overflow-visible">
             <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-4 flex-wrap print:px-2 print:py-1.5 print:bg-slate-100">
               <div>
                 <h3 className="font-display text-sm font-bold text-slate-900 tracking-wide uppercase print:text-xs">
-                  Table A — Resident Deposit &amp; Registration Fee Schedule
+                  Table B — Refunded Deposits (Returned to Students)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 print:text-[10px]">
+                  Itemized schedule of security deposits returned to checked-out or departing residents ·{' '}
+                  {upfrontFeeReport.refundedDepositRows.length} resident(s)
+                </p>
+              </div>
+              <span className="text-xs font-mono font-bold tabular-nums text-slate-800 print:text-[10px]">
+                Total: {formatRM(upfrontFeeReport.totals.totalDepositRefunded)}
+              </span>
+            </div>
+
+            {upfrontFeeReport.refundedDepositRows.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500 print:p-3">
+                No refunded deposits match the current filters.
+              </div>
+            ) : (
+              <div className="overflow-x-auto print:overflow-visible">
+                <table className="w-full text-left border-collapse text-xs print:text-[9px]">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase print:bg-slate-100">
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Student Name &amp; ID
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Unit
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Check-Out Reason
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
+                        Refunded Amount (RM)
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Refund Date
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold min-w-[220px] print:px-1.5 print:py-1">
+                        Refund Voucher / Approval Notes
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {upfrontFeeReport.refundedDepositRows.map((row) => {
+                      const reason = resolveCheckOutReason(
+                        row.student.checkOutReason
+                      );
+                      return (
+                        <tr
+                          key={row.student.studentId}
+                          className="hover:bg-slate-50/80 transition-colors"
+                        >
+                          <td className="px-3 py-2.5 print:px-1.5 print:py-1">
+                            <div className="font-semibold text-slate-900">
+                              {row.student.fullName}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500 print:text-[8px]">
+                              {row.student.studentId} · {row.student.status}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
+                            <div className="font-mono font-medium text-slate-900">
+                              {row.unitCode}
+                            </div>
+                            <div className="text-[11px] text-slate-500 print:text-[8px]">
+                              {row.hostelLocation === 'Nilai Square'
+                                ? 'Nilai Square (NSQ)'
+                                : row.hostelLocation}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
+                            {reason ? (
+                              <span
+                                className={`inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded border print:text-[8px] ${getCheckOutReasonBadgeStyle(
+                                  reason
+                                )}`}
+                              >
+                                {getCheckOutReasonShortLabel(reason)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-slate-900 whitespace-nowrap print:px-1.5 print:py-1">
+                            {formatRM(row.depositPaid)}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono tabular-nums text-slate-700 whitespace-nowrap print:px-1.5 print:py-1">
+                            {row.depositDispositionDate || '—'}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-700 print:px-1.5 print:py-1">
+                            {row.depositDispositionNotes || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-slate-900 print:bg-slate-100 print:border-slate-400">
+                      <td
+                        colSpan={3}
+                        className="px-3 py-2.5 text-right uppercase text-xs print:px-1.5 print:py-1.5 print:text-[9px]"
+                      >
+                        Total Refunded Deposits (RM)
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-1.5 print:py-1.5">
+                        {formatRM(upfrontFeeReport.totals.totalDepositRefunded)}
+                      </td>
+                      <td colSpan={2} className="px-3 py-2.5 print:px-1.5 print:py-1.5" />
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* Table C: Pending Deposit Clearance & Unpaid Upfront Balances */}
+          <section className="bg-white border border-red-200 rounded-xl overflow-hidden print:border-slate-400 print:rounded-none print:overflow-visible">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-red-200 bg-red-50/40 flex items-center justify-between gap-4 flex-wrap print:px-2 print:py-1.5 print:bg-slate-100 print:border-slate-300">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900 tracking-wide uppercase print:text-xs">
+                  Table C — Pending Deposit Clearance &amp; Unpaid Upfront Balances
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5 print:text-[10px]">
+                  Checked-out students with held deposits awaiting refund/forfeiture clearance plus residents owing deposit or registration fees ·{' '}
+                  {upfrontFeeReport.pendingClearanceAndBalanceRows.length} resident(s)
+                </p>
+              </div>
+              <div className="flex items-center gap-4 text-xs font-mono font-bold tabular-nums print:text-[10px]">
+                <span className="text-amber-900">
+                  Awaiting Clearance:{' '}
+                  {formatRM(upfrontFeeReport.totals.checkedOutHeldClearanceRM)}
+                </span>
+                <span className="text-red-700">
+                  Unpaid Upfront:{' '}
+                  {formatRM(upfrontFeeReport.totals.totalCombinedPending)}
+                </span>
+              </div>
+            </div>
+
+            {upfrontFeeReport.pendingClearanceAndBalanceRows.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500 print:p-3">
+                No checked-out deposits awaiting clearance and no unpaid deposit or registration fee balances match the current filters.
+              </div>
+            ) : (
+              <div className="overflow-x-auto print:overflow-visible">
+                <table className="w-full text-left border-collapse text-xs print:text-[8.5px]">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase print:bg-slate-100">
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Student Name &amp; ID
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Unit
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Status / Reason
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
+                        Clearance / Balance Flag
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
+                        Held Deposit (RM)
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
+                        Pending Deposit (RM)
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
+                        Pending Reg. Fee (RM)
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
+                        Total Unpaid (RM)
+                      </th>
+                      <th className="px-3 py-2.5 font-semibold min-w-[160px] print:px-1.5 print:py-1">
+                        Notes
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {upfrontFeeReport.pendingClearanceAndBalanceRows.map((row) => {
+                      const isCheckedOutHeld =
+                        row.student.status === 'Checked-Out' &&
+                        row.depositPaid > 0.009 &&
+                        row.depositDisposition === 'Held';
+                      const reason = resolveCheckOutReason(
+                        row.student.checkOutReason
+                      );
+                      return (
+                        <tr
+                          key={row.student.studentId}
+                          className="hover:bg-slate-50/80 transition-colors"
+                        >
+                          <td className="px-3 py-2.5 print:px-1.5 print:py-1">
+                            <div className="font-semibold text-slate-900">
+                              {row.student.fullName}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500 print:text-[8px]">
+                              {row.student.studentId} · {row.occupantType}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
+                            <div className="font-mono font-medium text-slate-900">
+                              {row.unitCode}
+                            </div>
+                            <div className="text-[11px] text-slate-500 print:text-[8px]">
+                              {row.hostelLocation === 'Nilai Square'
+                                ? 'Nilai Square (NSQ)'
+                                : row.hostelLocation}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
+                            <span
+                              className={`font-medium ${
+                                row.student.status === 'Active'
+                                  ? 'text-emerald-700'
+                                  : row.student.status === 'Checked-Out'
+                                    ? 'text-slate-700'
+                                    : 'text-red-700'
+                              }`}
+                            >
+                              {row.student.status}
+                            </span>
+                            {row.student.status === 'Checked-Out' && reason && (
+                              <span
+                                className={`mt-1 block w-fit px-1.5 py-0.5 text-[10px] font-semibold rounded border print:text-[7.5px] ${getCheckOutReasonBadgeStyle(
+                                  reason
+                                )}`}
+                              >
+                                {getCheckOutReasonShortLabel(reason)}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 print:px-1.5 print:py-1">
+                            <div className="flex flex-col items-start gap-1">
+                              {isCheckedOutHeld && (
+                                <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded border bg-amber-50 text-amber-900 border-amber-200 print:text-[7.5px]">
+                                  Deposit Clearance Pending (Held)
+                                </span>
+                              )}
+                              {row.hasPending && (
+                                <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded border bg-red-50 text-red-800 border-red-200 print:text-[7.5px]">
+                                  Unpaid Deposit / Reg. Fee
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-1.5 print:py-1">
+                            {isCheckedOutHeld ? (
+                              <span className="font-semibold text-amber-900">
+                                {formatRM(row.depositPaid)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-1.5 print:py-1">
+                            {row.depositPending > 0.009 ? (
+                              <span className="font-semibold text-red-700">
+                                {formatRM(row.depositPending)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-1.5 print:py-1">
+                            {row.regFeePending > 0.009 ? (
+                              <span className="font-semibold text-red-700">
+                                {formatRM(row.regFeePending)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-bold tabular-nums text-red-700 whitespace-nowrap print:px-1.5 print:py-1">
+                            {row.totalUpfrontPending > 0.009
+                              ? formatRM(row.totalUpfrontPending)
+                              : 'RM 0.00'}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-600 print:px-1.5 print:py-1">
+                            {row.upfrontFeeNotes ||
+                              row.student.checkOutNotes ||
+                              '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-slate-900 print:bg-slate-100 print:border-slate-400">
+                      <td
+                        colSpan={4}
+                        className="px-3 py-2.5 text-right uppercase text-xs print:px-1.5 print:py-1.5 print:text-[9px]"
+                      >
+                        Totals ({upfrontFeeReport.pendingClearanceAndBalanceRows.length}{' '}
+                        resident
+                        {upfrontFeeReport.pendingClearanceAndBalanceRows.length === 1
+                          ? ''
+                          : 's'}
+                        )
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-amber-900 whitespace-nowrap print:px-1.5 print:py-1.5">
+                        {formatRM(upfrontFeeReport.totals.checkedOutHeldClearanceRM)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-red-700 whitespace-nowrap print:px-1.5 print:py-1.5">
+                        {formatRM(upfrontFeeReport.totals.totalDepositPending)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-red-700 whitespace-nowrap print:px-1.5 print:py-1.5">
+                        {formatRM(upfrontFeeReport.totals.totalRegFeePending)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-red-700 whitespace-nowrap print:px-1.5 print:py-1.5">
+                        {formatRM(upfrontFeeReport.totals.totalCombinedPending)}
+                      </td>
+                      <td className="px-3 py-2.5 print:px-1.5 print:py-1.5" />
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* Table D: Complete Resident Deposit & Registration Fee Schedule */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden print:border-slate-400 print:rounded-none print:overflow-visible">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-4 flex-wrap print:px-2 print:py-1.5 print:bg-slate-100">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900 tracking-wide uppercase print:text-xs">
+                  Table D — Complete Resident Deposit &amp; Registration Fee Schedule
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 print:text-[10px]">
                   {upfrontFeeReport.totals.residentCount} resident(s) ·{' '}
@@ -2864,202 +3581,6 @@ export function ReportsTab({
                           </span>
                         </div>
                       </td>
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
-            )}
-          </section>
-
-          {/* Table B: Forfeited Deposits (Usable by GIS) */}
-          <section className="bg-white border border-amber-200 rounded-xl overflow-hidden print:border-slate-400 print:rounded-none print:overflow-visible">
-            <div className="px-4 sm:px-5 py-3.5 border-b border-amber-200 bg-amber-50/60 flex items-center justify-between gap-4 flex-wrap print:px-2 print:py-1.5 print:bg-slate-100 print:border-slate-300">
-              <div>
-                <h3 className="font-display text-sm font-bold text-amber-950 tracking-wide uppercase print:text-xs print:text-slate-900">
-                  Table B — Forfeited Deposits (Usable by GIS)
-                </h3>
-                <p className="text-xs text-amber-900/80 mt-0.5 print:text-[10px] print:text-slate-600">
-                  Rejected security deposit refunds retained as non-refundable GIS funds ·{' '}
-                  {upfrontFeeReport.forfeitedDepositRows.length} resident(s)
-                </p>
-              </div>
-              <span className="text-xs font-mono font-bold tabular-nums text-amber-900 print:text-[10px] print:text-slate-900">
-                Total: {formatRM(upfrontFeeReport.totals.totalDepositForfeited)}
-              </span>
-            </div>
-
-            {upfrontFeeReport.forfeitedDepositRows.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500 print:p-3">
-                No forfeited deposits match the current filters.
-              </div>
-            ) : (
-              <div className="overflow-x-auto print:overflow-visible">
-                <table className="w-full text-left border-collapse text-xs print:text-[9px]">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase print:bg-slate-100">
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
-                        Student Name &amp; ID
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
-                        Last Unit / Room
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
-                        Deposit Amount Forfeited (RM)
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
-                        Forfeiture Date
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold min-w-[220px] print:px-1.5 print:py-1">
-                        Forfeiture Reason / Notes
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {upfrontFeeReport.forfeitedDepositRows.map((row) => (
-                      <tr
-                        key={row.student.studentId}
-                        className="hover:bg-amber-50/30 transition-colors"
-                      >
-                        <td className="px-3 py-2.5 print:px-1.5 print:py-1">
-                          <div className="font-semibold text-slate-900">
-                            {row.student.fullName}
-                          </div>
-                          <div className="font-mono text-[11px] text-slate-500 print:text-[8px]">
-                            {row.student.studentId} · {row.student.status}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
-                          <div className="font-mono font-medium text-slate-900">
-                            {row.unitCode}
-                          </div>
-                          <div className="text-[11px] text-slate-500 print:text-[8px]">
-                            {row.hostelLocation === 'Nilai Square'
-                              ? 'Nilai Square (NSQ)'
-                              : row.hostelLocation}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-amber-900 whitespace-nowrap print:px-1.5 print:py-1">
-                          {formatRM(row.depositPaid)}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono tabular-nums text-slate-700 whitespace-nowrap print:px-1.5 print:py-1">
-                          {row.depositDispositionDate || '—'}
-                        </td>
-                        <td className="px-3 py-2.5 text-slate-700 print:px-1.5 print:py-1">
-                          {row.depositDispositionNotes || '—'}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  <tfoot>
-                    <tr className="bg-amber-50/70 border-t-2 border-amber-300 font-bold text-amber-950 print:bg-slate-100 print:border-slate-400 print:text-slate-900">
-                      <td
-                        colSpan={2}
-                        className="px-3 py-2.5 text-right uppercase text-xs print:px-1.5 print:py-1.5 print:text-[9px]"
-                      >
-                        Total Deposits Forfeited — Usable by GIS (RM)
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-1.5 print:py-1.5">
-                        {formatRM(upfrontFeeReport.totals.totalDepositForfeited)}
-                      </td>
-                      <td colSpan={2} className="px-3 py-2.5 print:px-1.5 print:py-1.5" />
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
-            )}
-          </section>
-
-          {/* Table C: Refunded Deposits (Returned to Students) */}
-          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden print:border-slate-400 print:rounded-none print:overflow-visible">
-            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-4 flex-wrap print:px-2 print:py-1.5 print:bg-slate-100">
-              <div>
-                <h3 className="font-display text-sm font-bold text-slate-900 tracking-wide uppercase print:text-xs">
-                  Table C — Refunded Deposits (Returned to Students)
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5 print:text-[10px]">
-                  Itemized schedule of security deposits returned to checked-out or departing residents ·{' '}
-                  {upfrontFeeReport.refundedDepositRows.length} resident(s)
-                </p>
-              </div>
-              <span className="text-xs font-mono font-bold tabular-nums text-slate-800 print:text-[10px]">
-                Total: {formatRM(upfrontFeeReport.totals.totalDepositRefunded)}
-              </span>
-            </div>
-
-            {upfrontFeeReport.refundedDepositRows.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500 print:p-3">
-                No refunded deposits match the current filters.
-              </div>
-            ) : (
-              <div className="overflow-x-auto print:overflow-visible">
-                <table className="w-full text-left border-collapse text-xs print:text-[9px]">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase print:bg-slate-100">
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
-                        Student Name &amp; ID
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
-                        Last Unit / Room
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap print:px-1.5 print:py-1">
-                        Deposit Amount Refunded (RM)
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold whitespace-nowrap print:px-1.5 print:py-1">
-                        Refund Date
-                      </th>
-                      <th className="px-3 py-2.5 font-semibold min-w-[220px] print:px-1.5 print:py-1">
-                        Refund Notes / Voucher Reference
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {upfrontFeeReport.refundedDepositRows.map((row) => (
-                      <tr
-                        key={row.student.studentId}
-                        className="hover:bg-slate-50/80 transition-colors"
-                      >
-                        <td className="px-3 py-2.5 print:px-1.5 print:py-1">
-                          <div className="font-semibold text-slate-900">
-                            {row.student.fullName}
-                          </div>
-                          <div className="font-mono text-[11px] text-slate-500 print:text-[8px]">
-                            {row.student.studentId} · {row.student.status}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap print:px-1.5 print:py-1">
-                          <div className="font-mono font-medium text-slate-900">
-                            {row.unitCode}
-                          </div>
-                          <div className="text-[11px] text-slate-500 print:text-[8px]">
-                            {row.hostelLocation === 'Nilai Square'
-                              ? 'Nilai Square (NSQ)'
-                              : row.hostelLocation}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-slate-900 whitespace-nowrap print:px-1.5 print:py-1">
-                          {formatRM(row.depositPaid)}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono tabular-nums text-slate-700 whitespace-nowrap print:px-1.5 print:py-1">
-                          {row.depositDispositionDate || '—'}
-                        </td>
-                        <td className="px-3 py-2.5 text-slate-700 print:px-1.5 print:py-1">
-                          {row.depositDispositionNotes || '—'}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  <tfoot>
-                    <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-slate-900 print:bg-slate-100 print:border-slate-400">
-                      <td
-                        colSpan={2}
-                        className="px-3 py-2.5 text-right uppercase text-xs print:px-1.5 print:py-1.5 print:text-[9px]"
-                      >
-                        Total Deposits Refunded (RM)
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap print:px-1.5 print:py-1.5">
-                        {formatRM(upfrontFeeReport.totals.totalDepositRefunded)}
-                      </td>
-                      <td colSpan={2} className="px-3 py-2.5 print:px-1.5 print:py-1.5" />
                     </tr>
                   </tfoot>
                 </table>

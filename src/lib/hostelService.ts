@@ -1062,6 +1062,190 @@ export async function updateRoomDetails(
   }
 }
 
+export function normalizeRoomIdKey(roomId: string | null | undefined): string {
+  return (roomId || '').trim().toUpperCase();
+}
+
+export interface UnmatchedRoomStudentDetail {
+  studentId: string;
+  fullName: string;
+  status: StudentStatus;
+  hasProfileRef: boolean;
+  stayHistoryCount: number;
+  paymentCount: number;
+  paymentsTotalRM: number;
+  monthlyFeeRM: number;
+}
+
+export interface UnmatchedRoomReferenceSummary {
+  roomId: string;
+  normalizedRoomId: string;
+  profileCount: number;
+  stayHistoryCount: number;
+  paymentCount: number;
+  totalPaymentsRM: number;
+  totalMonthlyFeeRM: number;
+  affectedStudentIds: string[];
+  students: UnmatchedRoomStudentDetail[];
+}
+
+export function scanUnmatchedRoomReferences(
+  rooms: Room[],
+  students: Student[],
+  payments: Payment[]
+): UnmatchedRoomReferenceSummary[] {
+  const validRoomIds = new Set(
+    rooms.map((r) => normalizeRoomIdKey(r.roomId)).filter(Boolean)
+  );
+  const studentById = new Map(students.map((s) => [s.studentId, s]));
+
+  interface MutableEntry {
+    normalizedRoomId: string;
+    rawVariants: Set<string>;
+    profileCount: number;
+    stayHistoryCount: number;
+    paymentCount: number;
+    totalPaymentsRM: number;
+    studentMap: Map<string, UnmatchedRoomStudentDetail>;
+  }
+
+  const entries = new Map<string, MutableEntry>();
+
+  const ensureEntry = (rawTrimmed: string, normKey: string): MutableEntry => {
+    let entry = entries.get(normKey);
+    if (!entry) {
+      entry = {
+        normalizedRoomId: normKey,
+        rawVariants: new Set<string>(),
+        profileCount: 0,
+        stayHistoryCount: 0,
+        paymentCount: 0,
+        totalPaymentsRM: 0,
+        studentMap: new Map<string, UnmatchedRoomStudentDetail>(),
+      };
+      entries.set(normKey, entry);
+    }
+    if (rawTrimmed) {
+      entry.rawVariants.add(rawTrimmed);
+    }
+    return entry;
+  };
+
+  const ensureStudentDetail = (
+    entry: MutableEntry,
+    studentId: string,
+    fallbackName?: string
+  ): UnmatchedRoomStudentDetail => {
+    const key = studentId || '__UNLINKED__';
+    let detail = entry.studentMap.get(key);
+    if (!detail) {
+      const stu = studentById.get(studentId);
+      detail = {
+        studentId: stu?.studentId || studentId || 'UNLINKED',
+        fullName: stu?.fullName || fallbackName || studentId || 'Unlinked Record',
+        status: stu?.status || 'Checked-Out',
+        hasProfileRef: false,
+        stayHistoryCount: 0,
+        paymentCount: 0,
+        paymentsTotalRM: 0,
+        monthlyFeeRM: stu
+          ? Math.max(0, Number(stu.effectiveMonthlyFee) || Number(stu.standardRoomRate) || 0)
+          : 0,
+      };
+      entry.studentMap.set(key, detail);
+    }
+    return detail;
+  };
+
+  for (const s of students) {
+    const rawAssigned = (s.assignedRoomId || '').trim();
+    const normAssigned = normalizeRoomIdKey(rawAssigned);
+    if (normAssigned && !validRoomIds.has(normAssigned)) {
+      const entry = ensureEntry(rawAssigned, normAssigned);
+      const detail = ensureStudentDetail(entry, s.studentId, s.fullName);
+      if (!detail.hasProfileRef) {
+        detail.hasProfileRef = true;
+        entry.profileCount += 1;
+      }
+      const fee = Math.max(
+        0,
+        Number(s.effectiveMonthlyFee) || Number(s.standardRoomRate) || 0
+      );
+      detail.monthlyFeeRM = Math.max(detail.monthlyFeeRM, fee);
+    }
+
+    if (Array.isArray(s.stayHistory)) {
+      for (const seg of s.stayHistory) {
+        const rawSeg = (seg.roomId || '').trim();
+        const normSeg = normalizeRoomIdKey(rawSeg);
+        if (!normSeg || validRoomIds.has(normSeg)) continue;
+        const entry = ensureEntry(rawSeg, normSeg);
+        const detail = ensureStudentDetail(entry, s.studentId, s.fullName);
+        detail.stayHistoryCount += 1;
+        entry.stayHistoryCount += 1;
+        const segFee = Math.max(
+          0,
+          Number(seg.effectiveMonthlyFee) ||
+            Number(seg.standardRoomRate) ||
+            Number(s.effectiveMonthlyFee) ||
+            0
+        );
+        detail.monthlyFeeRM = Math.max(detail.monthlyFeeRM, segFee);
+      }
+    }
+  }
+
+  for (const p of payments) {
+    const rawPay = (p.roomId || '').trim();
+    const normPay = normalizeRoomIdKey(rawPay);
+    if (!normPay || validRoomIds.has(normPay)) continue;
+    const entry = ensureEntry(rawPay, normPay);
+    const detail = ensureStudentDetail(entry, p.studentId, p.studentName);
+    const amt = Math.round((Number(p.amount) || 0) * 100) / 100;
+    detail.paymentCount += 1;
+    detail.paymentsTotalRM = Math.round((detail.paymentsTotalRM + amt) * 100) / 100;
+    entry.paymentCount += 1;
+    entry.totalPaymentsRM = Math.round((entry.totalPaymentsRM + amt) * 100) / 100;
+  }
+
+  return Array.from(entries.values())
+    .map((entry) => {
+      const variants = Array.from(entry.rawVariants);
+      const preferredLabel =
+        variants.find((v) => v === entry.normalizedRoomId) ||
+        variants[0] ||
+        entry.normalizedRoomId;
+      const studentsList = Array.from(entry.studentMap.values()).sort((a, b) => {
+        if (a.status !== b.status) {
+          if (a.status === 'Active') return -1;
+          if (b.status === 'Active') return 1;
+        }
+        return a.fullName.localeCompare(b.fullName);
+      });
+      const affectedStudentIds = studentsList
+        .map((st) => st.studentId)
+        .filter((id) => studentById.has(id));
+      const totalMonthlyFeeRM = Math.round(
+        studentsList
+          .filter((st) => st.hasProfileRef || st.stayHistoryCount > 0)
+          .reduce((sum, st) => sum + st.monthlyFeeRM, 0) * 100
+      ) / 100;
+
+      return {
+        roomId: preferredLabel,
+        normalizedRoomId: entry.normalizedRoomId,
+        profileCount: entry.profileCount,
+        stayHistoryCount: entry.stayHistoryCount,
+        paymentCount: entry.paymentCount,
+        totalPaymentsRM: Math.round(entry.totalPaymentsRM * 100) / 100,
+        totalMonthlyFeeRM,
+        affectedStudentIds,
+        students: studentsList,
+      };
+    })
+    .sort((a, b) => a.roomId.localeCompare(b.roomId));
+}
+
 export async function remapOrphanRoomId(
   oldRoomId: string,
   targetRoomId: string,
@@ -1070,44 +1254,89 @@ export async function remapOrphanRoomId(
   oldRoomId: string;
   targetRoomId: string;
   updatedStudentsCount: number;
+  updatedProfileCount: number;
+  updatedStayHistorySegmentsCount: number;
   updatedPaymentsCount: number;
   occupancyRefreshed: boolean;
 }> {
   const email = assertStaffEmail(updatedBy);
   const cleanOld = (oldRoomId || '').trim();
   const cleanTarget = (targetRoomId || '').trim();
+  const normalizedOld = normalizeRoomIdKey(cleanOld);
+  const normalizedTarget = normalizeRoomIdKey(cleanTarget);
 
-  if (!cleanOld || !cleanTarget) {
+  if (!normalizedOld || !normalizedTarget) {
     throw new Error('Both unmatched Room ID and valid target Bed ID are required.');
   }
-  if (cleanOld === cleanTarget) {
+  if (normalizedOld === normalizedTarget) {
     throw new Error('Target Bed ID must be different from the unmatched Room ID.');
   }
 
-  const targetRoomRef = doc(db, 'rooms', cleanTarget);
+  let resolvedTargetRoomId = cleanTarget;
+  let targetRoomRef = doc(db, 'rooms', cleanTarget);
   try {
-    const targetRoomSnap = await getDoc(targetRoomRef);
+    let targetRoomSnap = await getDoc(targetRoomRef);
     if (!targetRoomSnap.exists()) {
-      throw new Error(`Target bed "${cleanTarget}" does not exist in Room Inventory.`);
+      const allRoomsSnap = await getDocs(collection(db, 'rooms'));
+      const matchedRoomDoc = allRoomsSnap.docs.find((d) => {
+        const data = d.data() as Room;
+        return (
+          normalizeRoomIdKey(d.id) === normalizedTarget ||
+          normalizeRoomIdKey(data.roomId) === normalizedTarget
+        );
+      });
+      if (!matchedRoomDoc) {
+        throw new Error(`Target bed "${cleanTarget}" does not exist in Room Inventory.`);
+      }
+      targetRoomSnap = matchedRoomDoc;
+      resolvedTargetRoomId = matchedRoomDoc.id;
+      targetRoomRef = doc(db, 'rooms', resolvedTargetRoomId);
     }
     const targetRoom = targetRoomSnap.data() as Room;
+    const canonicalTargetRoomId = (targetRoom.roomId || resolvedTargetRoomId).trim();
 
-    const [studentsSnap, paymentsSnap] = await Promise.all([
-      getDocs(
-        query(collection(db, 'students'), where('assignedRoomId', '==', cleanOld))
-      ),
-      getDocs(
-        query(collection(db, 'payments'), where('roomId', '==', cleanOld))
-      ),
+    const [allStudentsSnap, allPaymentsSnap] = await Promise.all([
+      getDocs(collection(db, 'students')),
+      getDocs(collection(db, 'payments')),
     ]);
 
-    const matchedStudents = studentsSnap.docs.map((docSnap) => ({
-      id: docSnap.id,
-      data: docSnap.data() as Student,
-    }));
+    const studentById = new Map<string, Student>();
+    const studentsToUpdate: Array<{
+      id: string;
+      data: Student;
+      profileMatches: boolean;
+      matchedStayCount: number;
+    }> = [];
+
+    for (const docSnap of allStudentsSnap.docs) {
+      const sData = docSnap.data() as Student;
+      studentById.set(docSnap.id, sData);
+      const profileMatches =
+        normalizeRoomIdKey(sData.assignedRoomId) === normalizedOld;
+      const matchedStayCount = Array.isArray(sData.stayHistory)
+        ? sData.stayHistory.filter(
+            (seg) => normalizeRoomIdKey(seg.roomId) === normalizedOld
+          ).length
+        : 0;
+      if (profileMatches || matchedStayCount > 0) {
+        studentsToUpdate.push({
+          id: docSnap.id,
+          data: sData,
+          profileMatches,
+          matchedStayCount,
+        });
+      }
+    }
+
+    const paymentsToUpdate = allPaymentsSnap.docs.filter((docSnap) => {
+      const pData = docSnap.data() as Payment;
+      return normalizeRoomIdKey(pData.roomId) === normalizedOld;
+    });
 
     const activeIncoming =
-      matchedStudents.find((item) => item.data.status === 'Active')?.data ?? null;
+      studentsToUpdate.find(
+        (item) => item.profileMatches && item.data.status === 'Active'
+      )?.data ?? null;
 
     let roomOccupancyPayload: Record<string, unknown> | null = null;
 
@@ -1117,19 +1346,15 @@ export async function remapOrphanRoomId(
         targetRoom.currentStudentId &&
         targetRoom.currentStudentId !== activeIncoming.studentId
       ) {
-        const currentOccSnap = await getDoc(
-          doc(db, 'students', targetRoom.currentStudentId)
-        );
-        const currentOccData = currentOccSnap.exists()
-          ? (currentOccSnap.data() as Student)
-          : null;
+        const currentOccData =
+          studentById.get(targetRoom.currentStudentId) ?? null;
         if (
           currentOccData &&
           currentOccData.status === 'Active' &&
-          currentOccData.assignedRoomId === cleanTarget
+          normalizeRoomIdKey(currentOccData.assignedRoomId) === normalizedTarget
         ) {
           throw new Error(
-            `Target bed "${cleanTarget}" is already occupied by Active resident ${currentOccData.fullName} (${currentOccData.studentId}). Choose a Vacant bed instead.`
+            `Target bed "${canonicalTargetRoomId}" is already occupied by Active resident ${currentOccData.fullName} (${currentOccData.studentId}). Choose a Vacant or Legacy bed instead.`
           );
         }
       }
@@ -1139,7 +1364,7 @@ export async function remapOrphanRoomId(
         targetRoom.exclusiveResidentId !== activeIncoming.studentId
       ) {
         throw new Error(
-          `Target bed "${cleanTarget}" is currently Reserved / Blocked for ${targetRoom.exclusiveResidentId}. Choose a Vacant bed instead.`
+          `Target bed "${canonicalTargetRoomId}" is currently Reserved / Blocked for ${targetRoom.exclusiveResidentId}. Choose a Vacant or Legacy bed instead.`
         );
       }
 
@@ -1156,12 +1381,11 @@ export async function remapOrphanRoomId(
         updatedAt: serverTimestamp(),
       };
     } else if (targetRoom.status !== 'Occupied' || !targetRoom.currentStudentId) {
-      const existingTargetStudentsSnap = await getDocs(
-        query(collection(db, 'students'), where('assignedRoomId', '==', cleanTarget))
+      const activeOnTarget = Array.from(studentById.values()).find(
+        (st) =>
+          st.status === 'Active' &&
+          normalizeRoomIdKey(st.assignedRoomId) === normalizedTarget
       );
-      const activeOnTarget = existingTargetStudentsSnap.docs
-        .map((d) => d.data() as Student)
-        .find((st) => st.status === 'Active');
 
       if (activeOnTarget) {
         roomOccupancyPayload = {
@@ -1195,32 +1419,43 @@ export async function remapOrphanRoomId(
       opsInBatch += 1;
     }
 
-    for (const { id: studentId, data: sData } of matchedStudents) {
+    let updatedProfileCount = 0;
+    let updatedStayHistorySegmentsCount = 0;
+
+    for (const item of studentsToUpdate) {
       await flushBatchIfNeeded();
-      const updatedHistory = Array.isArray(sData.stayHistory)
-        ? sData.stayHistory.map((seg) =>
-            seg.roomId === cleanOld
-              ? { ...seg, roomId: cleanTarget, hostelLocation: targetRoom.location }
-              : seg
-          )
-        : undefined;
       const studentUpdate: Record<string, unknown> = {
-        assignedRoomId: cleanTarget,
-        hostelLocation: targetRoom.location,
         updatedBy: email,
         updatedAt: serverTimestamp(),
       };
-      if (updatedHistory) {
-        studentUpdate.stayHistory = updatedHistory;
+
+      if (item.profileMatches) {
+        studentUpdate.assignedRoomId = canonicalTargetRoomId;
+        studentUpdate.hostelLocation = targetRoom.location;
+        updatedProfileCount += 1;
       }
-      batch.update(doc(db, 'students', studentId), studentUpdate);
+
+      if (item.matchedStayCount > 0 && Array.isArray(item.data.stayHistory)) {
+        studentUpdate.stayHistory = item.data.stayHistory.map((seg) =>
+          normalizeRoomIdKey(seg.roomId) === normalizedOld
+            ? {
+                ...seg,
+                roomId: canonicalTargetRoomId,
+                hostelLocation: targetRoom.location,
+              }
+            : seg
+        );
+        updatedStayHistorySegmentsCount += item.matchedStayCount;
+      }
+
+      batch.update(doc(db, 'students', item.id), studentUpdate);
       opsInBatch += 1;
     }
 
-    for (const paySnap of paymentsSnap.docs) {
+    for (const paySnap of paymentsToUpdate) {
       await flushBatchIfNeeded();
       batch.update(doc(db, 'payments', paySnap.id), {
-        roomId: cleanTarget,
+        roomId: canonicalTargetRoomId,
         hostelLocation: targetRoom.location,
         updatedBy: email,
         updatedAt: serverTimestamp(),
@@ -1234,9 +1469,11 @@ export async function remapOrphanRoomId(
 
     return {
       oldRoomId: cleanOld,
-      targetRoomId: cleanTarget,
-      updatedStudentsCount: matchedStudents.length,
-      updatedPaymentsCount: paymentsSnap.size,
+      targetRoomId: canonicalTargetRoomId,
+      updatedStudentsCount: studentsToUpdate.length,
+      updatedProfileCount,
+      updatedStayHistorySegmentsCount,
+      updatedPaymentsCount: paymentsToUpdate.length,
       occupancyRefreshed: Boolean(roomOccupancyPayload),
     };
   } catch (error) {
@@ -1250,7 +1487,7 @@ export async function remapOrphanRoomId(
     ) {
       throw error;
     }
-    handleFirestoreError(error, OperationType.WRITE, `rooms/${cleanTarget}`);
+    handleFirestoreError(error, OperationType.WRITE, `rooms/${resolvedTargetRoomId}`);
   }
 }
 

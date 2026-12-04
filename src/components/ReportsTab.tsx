@@ -46,6 +46,7 @@ import {
 import {
   computeUnitCapacities,
   getStudentMonthlyLedger,
+  normalizeRoomIdKey,
   summarizeUnpaidMonths,
 } from '../lib/hostelService';
 
@@ -450,6 +451,8 @@ export function ReportsTab({
       actualByMonth: number[];
       optimalByMonth: number[];
       availableBedsByMonth: number[];
+      stayRecordCount: number;
+      paymentRecordCount: number;
       isArchived: boolean;
       isConsolidatedLegacy: boolean;
     }
@@ -506,6 +509,8 @@ export function ReportsTab({
           actualByMonth: Array.from({ length: 12 }, () => 0),
           optimalByMonth: Array.from({ length: 12 }, () => 0),
           availableBedsByMonth: Array.from({ length: 12 }, () => 0),
+          stayRecordCount: 0,
+          paymentRecordCount: 0,
           isArchived: true,
           isConsolidatedLegacy: true,
         };
@@ -530,7 +535,10 @@ export function ReportsTab({
         }
         legacyAcc.bedLabels.push(r.bedSlot);
         legacyAcc.legacySourceUnits.add(r.roomId || r.unitNo || 'Jati (Past)');
-        roomIdToUnitKey.set(r.roomId, JATI_PAST_UNIT_KEY);
+        const normJatiRoomId = normalizeRoomIdKey(r.roomId);
+        if (normJatiRoomId) {
+          roomIdToUnitKey.set(normJatiRoomId, JATI_PAST_UNIT_KEY);
+        }
         continue;
       }
       const uKey = makeUnitKey(r.location, r.block, r.unitNo);
@@ -581,6 +589,8 @@ export function ReportsTab({
         actualByMonth: Array.from({ length: 12 }, () => 0),
         optimalByMonth: Array.from({ length: 12 }, () => 0),
         availableBedsByMonth: Array.from({ length: 12 }, () => 0),
+        stayRecordCount: 0,
+        paymentRecordCount: 0,
         isArchived: false,
         isConsolidatedLegacy: false,
       };
@@ -590,10 +600,13 @@ export function ReportsTab({
 
       unitsByKey.set(uKey, unitAcc);
 
-      unitCodeToUnitKey.set(defaultUnitCode, uKey);
+      unitCodeToUnitKey.set(defaultUnitCode.toUpperCase(), uKey);
       unitCodeToUnitKey.set(unitCode.toUpperCase(), uKey);
       for (const bed of sortedBeds) {
-        roomIdToUnitKey.set(bed.roomId, uKey);
+        const normBedId = normalizeRoomIdKey(bed.roomId);
+        if (normBedId) {
+          roomIdToUnitKey.set(normBedId, uKey);
+        }
       }
     }
 
@@ -602,27 +615,28 @@ export function ReportsTab({
       fallbackLocation?: ResidentHostelLocation,
       fallbackRate?: number
     ): string | null => {
-      const roomId = (rawRoomId || '').trim();
-      if (!roomId) return null;
+      const cleanRoomId = (rawRoomId || '').trim();
+      const normalizedRoomId = normalizeRoomIdKey(cleanRoomId);
+      if (!normalizedRoomId) return null;
 
-      if (isJatiPastIdentifier(roomId)) {
+      if (isJatiPastIdentifier(normalizedRoomId)) {
         const legacyAcc = ensureJatiPastAccumulator();
-        legacyAcc.legacySourceUnits.add(roomId);
+        legacyAcc.legacySourceUnits.add(cleanRoomId);
         if (typeof fallbackRate === 'number' && fallbackRate > 0) {
           legacyAcc.observedRates.add(roundMoney(fallbackRate));
         }
-        roomIdToUnitKey.set(roomId, JATI_PAST_UNIT_KEY);
+        roomIdToUnitKey.set(normalizedRoomId, JATI_PAST_UNIT_KEY);
         return JATI_PAST_UNIT_KEY;
       }
 
-      const exact = roomIdToUnitKey.get(roomId);
+      const exact = roomIdToUnitKey.get(normalizedRoomId);
       if (exact) return exact;
 
-      const parsed = parseUnitPrefixFromRoomId(roomId);
+      const parsed = parseUnitPrefixFromRoomId(normalizedRoomId);
       if (parsed) {
-        const matchedCode = unitCodeToUnitKey.get(parsed.unitCode);
+        const matchedCode = unitCodeToUnitKey.get(parsed.unitCode.toUpperCase());
         if (matchedCode) {
-          roomIdToUnitKey.set(roomId, matchedCode);
+          roomIdToUnitKey.set(normalizedRoomId, matchedCode);
           return matchedCode;
         }
         const newKey = makeUnitKey(parsed.location, parsed.block, parsed.unitNo);
@@ -634,7 +648,7 @@ export function ReportsTab({
             location: parsed.location,
             block: parsed.block,
             unitNo: parsed.unitNo,
-            bedLabels: [roomId],
+            bedLabels: [cleanRoomId],
             totalBeds: 1,
             configuredBedsCount: 1,
             optimalMonthlyRent: rate,
@@ -646,28 +660,30 @@ export function ReportsTab({
             actualByMonth: Array.from({ length: 12 }, () => 0),
             optimalByMonth: Array.from({ length: 12 }, () => 0),
             availableBedsByMonth: Array.from({ length: 12 }, () => 0),
+            stayRecordCount: 0,
+            paymentRecordCount: 0,
             isArchived: true,
             isConsolidatedLegacy: false,
           };
           applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
           unitsByKey.set(newKey, acc);
-          unitCodeToUnitKey.set(parsed.unitCode, newKey);
+          unitCodeToUnitKey.set(parsed.unitCode.toUpperCase(), newKey);
         }
-        roomIdToUnitKey.set(roomId, newKey);
+        roomIdToUnitKey.set(normalizedRoomId, newKey);
         return newKey;
       }
 
       if (fallbackLocation && fallbackLocation !== 'Unassigned') {
-        const newKey = `${fallbackLocation}::ARCHIVED::${roomId}`;
+        const newKey = `${fallbackLocation}::ARCHIVED::${normalizedRoomId}`;
         if (!unitsByKey.has(newKey)) {
           const rate = roundMoney(fallbackRate || 0);
           const acc: UnitAccumulator = {
             unitKey: newKey,
-            unitCode: roomId,
+            unitCode: cleanRoomId,
             location: fallbackLocation,
             block: '-',
-            unitNo: roomId,
-            bedLabels: [roomId],
+            unitNo: cleanRoomId,
+            bedLabels: [cleanRoomId],
             totalBeds: 1,
             configuredBedsCount: 1,
             optimalMonthlyRent: rate,
@@ -679,13 +695,15 @@ export function ReportsTab({
             actualByMonth: Array.from({ length: 12 }, () => 0),
             optimalByMonth: Array.from({ length: 12 }, () => 0),
             availableBedsByMonth: Array.from({ length: 12 }, () => 0),
+            stayRecordCount: 0,
+            paymentRecordCount: 0,
             isArchived: true,
             isConsolidatedLegacy: false,
           };
           applyRoomCapacityToAccumulator(acc, { monthlyRate: rate }, true);
           unitsByKey.set(newKey, acc);
         }
-        roomIdToUnitKey.set(roomId, newKey);
+        roomIdToUnitKey.set(normalizedRoomId, newKey);
         return newKey;
       }
 
@@ -693,6 +711,7 @@ export function ReportsTab({
     };
 
     const yearPrefix = `${effectiveSelectedYear}-`;
+    const visibleMonthIndexSet = new Set(visibleMonthIndices);
     const studentMonthUnitMap = new Map<string, string>();
     const studentById = new Map(students.map((s) => [s.studentId, s]));
 
@@ -710,6 +729,13 @@ export function ReportsTab({
           continue;
         }
         if (effectiveSelectedYear > currentYear) {
+          continue;
+        }
+
+        const activeYearMonths = sb.billedMonths.filter(
+          (ym) => ym.startsWith(yearPrefix) && ym >= effectiveOperationStartMonth
+        );
+        if (activeYearMonths.length === 0) {
           continue;
         }
 
@@ -731,9 +757,7 @@ export function ReportsTab({
             : calculateFirstMonthDefaults(seg.startDate, seg.effectiveMonthlyFee)
                 .firstMonthCharge;
 
-        for (const ym of sb.billedMonths) {
-          if (!ym.startsWith(yearPrefix)) continue;
-          if (ym < effectiveOperationStartMonth) continue;
+        for (const ym of activeYearMonths) {
           const mIdx = Number.parseInt(ym.slice(5, 7), 10) - 1;
           if (mIdx < 0 || mIdx > 11) continue;
 
@@ -749,6 +773,9 @@ export function ReportsTab({
             Math.max(prevBeds, segBeds)
           );
           unitAcc.expectedByMonth[mIdx] += monthExpected;
+          if (visibleMonthIndexSet.has(mIdx)) {
+            unitAcc.stayRecordCount += 1;
+          }
           studentMonthUnitMap.set(`${student.studentId}::${ym}`, targetUnitKey);
         }
       }
@@ -786,10 +813,15 @@ export function ReportsTab({
       }
 
       if (isRentPayment) {
+        const payAmt = p.amount || 0;
         if (unitKey && unitsByKey.has(unitKey)) {
-          unitsByKey.get(unitKey)!.actualByMonth[mIdx] += p.amount || 0;
+          const targetUnit = unitsByKey.get(unitKey)!;
+          targetUnit.actualByMonth[mIdx] += payAmt;
+          if (visibleMonthIndexSet.has(mIdx) && Math.abs(payAmt) > 0.0001) {
+            targetUnit.paymentRecordCount += 1;
+          }
         } else {
-          unallocatedActualTotal += p.amount || 0;
+          unallocatedActualTotal += payAmt;
         }
       } else if (isRentRefund) {
         const refundAmt = p.amount || 0;
@@ -800,14 +832,49 @@ export function ReportsTab({
           if (waivedAmt > 0) {
             targetUnit.expectedByMonth[mIdx] -= waivedAmt;
           }
+          if (
+            visibleMonthIndexSet.has(mIdx) &&
+            (Math.abs(refundAmt) > 0.0001 || waivedAmt > 0.0001)
+          ) {
+            targetUnit.paymentRecordCount += 1;
+          }
         } else {
           unallocatedActualTotal -= refundAmt;
         }
       }
     }
 
-    // 3. Convert accumulators into sorted UnitSummaryRow objects
+    // 3. Convert accumulators into sorted UnitSummaryRow objects (omitting empty archived/legacy rows)
     const allUnitRows: UnitSummaryRow[] = Array.from(unitsByKey.values())
+      .filter((acc) => {
+        if (!acc.isArchived && !acc.isConsolidatedLegacy) {
+          return true;
+        }
+        const periodTenants = visibleMonthIndices.reduce(
+          (sum, idx) =>
+            sum +
+            Array.from(acc.tenantBedsByMonth[idx].values()).reduce(
+              (s, beds) => s + beds,
+              0
+            ),
+          0
+        );
+        const periodExpectedAbs = visibleMonthIndices.reduce(
+          (sum, idx) => sum + Math.max(0, roundMoney(acc.expectedByMonth[idx])),
+          0
+        );
+        const periodActualAbs = visibleMonthIndices.reduce(
+          (sum, idx) => sum + Math.max(0, roundMoney(acc.actualByMonth[idx])),
+          0
+        );
+        return (
+          periodTenants > 0 ||
+          acc.stayRecordCount > 0 ||
+          acc.paymentRecordCount > 0 ||
+          periodExpectedAbs > 0.009 ||
+          periodActualAbs > 0.009
+        );
+      })
       .map((acc) => {
         const months: MonthCellData[] = Array.from({ length: 12 }, (_, idx) => ({
           tenantCount: Array.from(acc.tenantBedsByMonth[idx].values()).reduce(
@@ -3827,40 +3894,6 @@ export function ReportsTab({
               </tfoot>
             </table>
           </section>
-
-          {/* Compact 3-Column Management Sign-Off Block */}
-          <div className="pt-2.5 grid grid-cols-3 gap-6 text-[9.5px] text-slate-800 break-inside-avoid">
-            <div>
-              <p className="font-semibold uppercase text-slate-600 mb-6">
-                Prepared By:
-              </p>
-              <div className="border-t border-slate-700 pt-1">
-                <p className="font-semibold">{staffName || staffEmail}</p>
-                <p className="text-slate-600">{staffRole}</p>
-                <p className="text-slate-500 mt-0.5">Date: {todayISO}</p>
-              </div>
-            </div>
-            <div>
-              <p className="font-semibold uppercase text-slate-600 mb-6">
-                Checked By:
-              </p>
-              <div className="border-t border-slate-700 pt-1">
-                <p className="font-semibold">Name &amp; Signature</p>
-                <p className="text-slate-600">Hostel Finance / Administration</p>
-                <p className="text-slate-500 mt-0.5">Date: __________________</p>
-              </div>
-            </div>
-            <div>
-              <p className="font-semibold uppercase text-slate-600 mb-6">
-                Approved By:
-              </p>
-              <div className="border-t border-slate-700 pt-1">
-                <p className="font-semibold">Name &amp; Signature</p>
-                <p className="text-slate-600">Management / Director</p>
-                <p className="text-slate-500 mt-0.5">Date: __________________</p>
-              </div>
-            </div>
-          </div>
         </div>
       )}
 
@@ -5294,20 +5327,6 @@ export function ReportsTab({
           </section>
         </div>
       )}
-
-        {/* Official Print Signature Footer (shown only on print for standard report) */}
-        <div className="hidden print:flex justify-start pt-6 mt-5 border-t border-slate-300 break-inside-avoid">
-          <div className="w-72">
-            <p className="text-[10px] font-semibold uppercase text-slate-600 mb-8">
-              Prepared By:
-            </p>
-            <div className="border-t border-slate-700 pt-1 text-[10px] text-slate-800">
-              <p className="font-semibold">{staffName || staffEmail}</p>
-              <p className="text-slate-600">{staffRole}</p>
-              <p className="text-slate-500 mt-0.5">Date: {todayISO}</p>
-            </div>
-          </div>
-        </div>
       </div>
     </div>
   );

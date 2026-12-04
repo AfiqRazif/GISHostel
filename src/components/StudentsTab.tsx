@@ -13,6 +13,7 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  Filter,
   LogOut,
   Pencil,
   Plus,
@@ -87,10 +88,13 @@ import {
   formatMonthShortLabel,
   getStudentMonthlyLedger,
   getUnitAvailabilityForRoom,
+  normalizeRoomIdKey,
   registerStudent,
   remapOrphanRoomId,
   saveStudentStayHistory,
+  scanUnmatchedRoomReferences,
   transferStudentRoom,
+  UnmatchedRoomReferenceSummary,
   updateCheckedOutDepositDisposition,
   updatePayment,
   updateStudentRecord,
@@ -362,6 +366,10 @@ export function StudentsTab({
   const [remapTargets, setRemapTargets] = useState<Record<string, string>>({});
   const [remappingRoomId, setRemappingRoomId] = useState<string | null>(null);
   const [remapError, setRemapError] = useState<string | null>(null);
+  const [orphanStudentFilter, setOrphanStudentFilter] = useState<{
+    roomId: string;
+    studentIds: string[];
+  } | null>(null);
 
   useEffect(() => {
     if (openDepositClearanceNonce && openDepositClearanceNonce > 0) {
@@ -694,6 +702,11 @@ export function StudentsTab({
         }
         return s.status === statusFilter;
       })
+      .filter((s) =>
+        orphanStudentFilter
+          ? orphanStudentFilter.studentIds.includes(s.studentId)
+          : true
+      )
       .filter((s) => {
         if (!q) return true;
         return (
@@ -711,6 +724,7 @@ export function StudentsTab({
     occupantTypeFilter,
     statusFilter,
     checkOutReasonFilter,
+    orphanStudentFilter,
     searchQuery,
   ]);
 
@@ -722,75 +736,51 @@ export function StudentsTab({
   }, [filteredStudents, billingByStudentId]);
 
   const validRoomIdSet = useMemo(
-    () => new Set(rooms.map((r) => r.roomId)),
+    () =>
+      new Set(
+        rooms.map((r) => normalizeRoomIdKey(r.roomId)).filter(Boolean)
+      ),
     [rooms]
   );
 
-  const unmatchedRoomEntries = useMemo(() => {
-    if (loading) return [];
-    const studentById = new Map(students.map((s) => [s.studentId, s]));
-    const map = new Map<
-      string,
-      {
-        roomId: string;
-        assignedStudents: Student[];
-        paymentLinkedStudents: Array<{
-          studentId: string;
-          fullName: string;
-          status: StudentStatus;
-        }>;
-        paymentCount: number;
-      }
-    >();
-
-    const ensureEntry = (rid: string) => {
-      let entry = map.get(rid);
-      if (!entry) {
-        entry = {
-          roomId: rid,
-          assignedStudents: [],
-          paymentLinkedStudents: [],
-          paymentCount: 0,
-        };
-        map.set(rid, entry);
-      }
-      return entry;
+  const legacyAndRegularRooms = useMemo(() => {
+    const isLegacyBed = (r: Room) => {
+      const upperId = normalizeRoomIdKey(r.roomId);
+      const upperBlock = (r.block || '').trim().toUpperCase();
+      const upperUnit = (r.unitNo || '').trim().toUpperCase();
+      return (
+        upperId.includes('LEGACY') ||
+        upperId.includes('PAST') ||
+        upperBlock.includes('LEGACY') ||
+        upperUnit.includes('PAST')
+      );
     };
+    const legacyBeds = allRoomsSorted.filter(isLegacyBed);
+    const activeBeds = allRoomsSorted.filter((r) => !isLegacyBed(r));
+    return { legacyBeds, activeBeds };
+  }, [allRoomsSorted]);
 
-    for (const s of students) {
-      const rid = (s.assignedRoomId || '').trim();
-      if (!rid || validRoomIdSet.has(rid)) continue;
-      const entry = ensureEntry(rid);
-      if (!entry.assignedStudents.some((st) => st.studentId === s.studentId)) {
-        entry.assignedStudents.push(s);
-      }
+  const unmatchedRoomEntries = useMemo<UnmatchedRoomReferenceSummary[]>(() => {
+    if (loading) return [];
+    return scanUnmatchedRoomReferences(rooms, students, payments);
+  }, [loading, rooms, students, payments]);
+
+  const handleFilterByOrphanRoom = (entry: UnmatchedRoomReferenceSummary) => {
+    if (orphanStudentFilter?.roomId === entry.roomId) {
+      setOrphanStudentFilter(null);
+      return;
     }
-
-    for (const p of payments) {
-      const rid = (p.roomId || '').trim();
-      if (!rid || validRoomIdSet.has(rid)) continue;
-      const entry = ensureEntry(rid);
-      entry.paymentCount += 1;
-      const linkedStu = studentById.get(p.studentId);
-      const alreadyAssigned = entry.assignedStudents.some(
-        (st) => st.studentId === p.studentId
-      );
-      const alreadyPaymentLinked = entry.paymentLinkedStudents.some(
-        (st) => st.studentId === p.studentId
-      );
-      if (!alreadyAssigned && !alreadyPaymentLinked) {
-        entry.paymentLinkedStudents.push({
-          studentId: p.studentId,
-          fullName: linkedStu?.fullName || p.studentName || p.studentId,
-          status: linkedStu?.status || 'Checked-Out',
-        });
-      }
-    }
-
-    return Array.from(map.values()).sort((a, b) =>
-      a.roomId.localeCompare(b.roomId)
-    );
-  }, [loading, students, payments, validRoomIdSet]);
+    setActiveSubView('all');
+    setSearchQuery('');
+    setLocationFilter('All');
+    setOccupantTypeFilter('All');
+    setStatusFilter('All');
+    setCheckOutReasonFilter('All');
+    setOrphanStudentFilter({
+      roomId: entry.roomId,
+      studentIds: entry.affectedStudentIds,
+    });
+  };
 
   const handleRemapOrphanRoom = async (oldRoomId: string) => {
     if (isViewer) return;
@@ -808,10 +798,19 @@ export function StudentsTab({
         delete next[oldRoomId];
         return next;
       });
+      if (
+        orphanStudentFilter &&
+        normalizeRoomIdKey(orphanStudentFilter.roomId) ===
+          normalizeRoomIdKey(oldRoomId)
+      ) {
+        setOrphanStudentFilter(null);
+      }
       setFeedbackBanner(
-        `Remapped "${res.oldRoomId}" → "${res.targetRoomId}": updated ${res.updatedStudentsCount} student profile${
+        `Deep cleaned "${res.oldRoomId}" → "${res.targetRoomId}": updated ${res.updatedStudentsCount} student record${
           res.updatedStudentsCount === 1 ? '' : 's'
-        } and ${res.updatedPaymentsCount} payment record${
+        } (${res.updatedProfileCount} profile, ${res.updatedStayHistorySegmentsCount} stay history segment${
+          res.updatedStayHistorySegmentsCount === 1 ? '' : 's'
+        }) and ${res.updatedPaymentsCount} payment record${
           res.updatedPaymentsCount === 1 ? '' : 's'
         }${res.occupancyRefreshed ? ' (bed occupancy refreshed)' : ''}.`
       );
@@ -2501,11 +2500,11 @@ export function StudentsTab({
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <div>
                 <p className="font-semibold text-amber-950">
-                  Unmatched Room ID{unmatchedRoomEntries.length === 1 ? '' : 's'} Detected ({unmatchedRoomEntries.length})
+                  Unmatched / Non-Inventory Room ID{unmatchedRoomEntries.length === 1 ? '' : 's'} Detected ({unmatchedRoomEntries.length})
                 </p>
                 <p className="text-[11px] text-amber-800 mt-0.5">
-                  These Room IDs appear on resident profiles or payment records but do not exist in Room Inventory. Select the valid bed and click{' '}
-                  <strong>Fix &amp; Sync</strong> to update all linked records.
+                  Detected across resident profiles, stay history segments, and payment records. Inspect affected students below or select a valid bed and click{' '}
+                  <strong>Deep Clean &amp; Sync</strong> to remap all references in one click.
                 </p>
               </div>
             </div>
@@ -2525,104 +2524,160 @@ export function StudentsTab({
             </div>
           )}
 
-          <div className="divide-y divide-amber-200/80 bg-white/80 border border-amber-200 rounded-lg">
+          <div className="divide-y divide-amber-200/80 bg-white/90 border border-amber-200 rounded-lg">
             {unmatchedRoomEntries.map((entry) => {
-              const linkedList =
-                entry.assignedStudents.length > 0
-                  ? entry.assignedStudents.map((s) => ({
-                      studentId: s.studentId,
-                      fullName: s.fullName,
-                      status: s.status,
-                      fromPaymentOnly: false,
-                    }))
-                  : entry.paymentLinkedStudents.map((s) => ({
-                      studentId: s.studentId,
-                      fullName: s.fullName,
-                      status: s.status,
-                      fromPaymentOnly: true,
-                    }));
               const selectedTarget = remapTargets[entry.roomId] || '';
               const isBusy = remappingRoomId === entry.roomId;
+              const isFilteringThisRoom =
+                orphanStudentFilter?.roomId === entry.roomId;
 
               return (
-                <div
-                  key={entry.roomId}
-                  className="px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
-                >
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="font-mono font-semibold text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300">
-                      {entry.roomId}
-                    </span>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {linkedList.length > 0 ? (
-                        linkedList.map((stu) => (
-                          <span
-                            key={stu.studentId}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-800"
-                          >
-                            {stu.fromPaymentOnly && (
-                              <span className="text-slate-400">Payment:</span>
-                            )}
-                            <span className="font-semibold">{stu.fullName}</span>
-                            <span className="font-mono text-slate-500">
-                              ({stu.studentId})
-                            </span>
-                            <span
-                              className={`px-1.5 py-0.25 rounded text-[10px] font-semibold border ${
-                                stu.status === 'Active'
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                  : 'bg-slate-100 text-slate-700 border-slate-200'
-                              }`}
-                            >
-                              {stu.status}
-                            </span>
-                          </span>
-                        ))
-                      ) : (
-                        <span className="text-[11px] text-slate-500 italic">
-                          No resident profile linked
+                <div key={entry.roomId} className="p-3 space-y-2.5">
+                  <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="font-mono font-semibold text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300">
+                        {entry.roomId}
+                      </span>
+                      {entry.profileCount > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-900 border border-blue-200 text-[11px] font-medium tabular-nums whitespace-nowrap">
+                          Profile: {entry.profileCount}
+                        </span>
+                      )}
+                      {entry.stayHistoryCount > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 text-[11px] font-medium tabular-nums whitespace-nowrap">
+                          Stay History: {entry.stayHistoryCount}
+                        </span>
+                      )}
+                      {entry.paymentCount > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 text-[11px] font-medium tabular-nums whitespace-nowrap">
+                          Payments: {entry.paymentCount} ({formatRM(entry.totalPaymentsRM)})
+                        </span>
+                      )}
+                      {entry.paymentCount === 0 && entry.totalMonthlyFeeRM > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 text-[11px] font-medium tabular-nums whitespace-nowrap">
+                          Billed Rate: {formatRM(entry.totalMonthlyFeeRM)}/mo
                         </span>
                       )}
                     </div>
 
-                    <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium tabular-nums whitespace-nowrap">
-                      {entry.paymentCount} payment{entry.paymentCount === 1 ? '' : 's'}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {entry.affectedStudentIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleFilterByOrphanRoom(entry)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                            isFilteringThisRoom
+                              ? 'bg-blue-900 text-white border-blue-900 hover:bg-blue-800'
+                              : 'bg-white text-amber-950 border-amber-300 hover:bg-amber-100/70'
+                          }`}
+                        >
+                          <Filter className="w-3.5 h-3.5" />
+                          <span>
+                            {isFilteringThisRoom
+                              ? 'Showing Filtered Students (Clear)'
+                              : 'Click to Filter These Students'}
+                          </span>
+                        </button>
+                      )}
+                      <select
+                        value={selectedTarget}
+                        disabled={remappingRoomId !== null}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setRemapError(null);
+                          setRemapTargets((prev) => ({
+                            ...prev,
+                            [entry.roomId]: val,
+                          }));
+                        }}
+                        aria-label={`Remap All ${entry.roomId} to Valid Bed`}
+                        className="px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-900 min-w-[235px]"
+                      >
+                        <option value="">Remap All to Valid Bed...</option>
+                        {legacyAndRegularRooms.legacyBeds.length > 0 && (
+                          <optgroup label="Legacy / Consolidated Beds">
+                            {legacyAndRegularRooms.legacyBeds.map((r) => (
+                              <option key={r.roomId} value={r.roomId}>
+                                {r.roomId} ({r.location === 'Apartment Desa Jati 2' ? 'DJ2' : 'NSQ'} · {r.status}
+                                {r.currentStudentName ? ` — ${r.currentStudentName}` : ''})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        <optgroup label="Room Inventory Beds">
+                          {legacyAndRegularRooms.activeBeds.map((r) => (
+                            <option key={r.roomId} value={r.roomId}>
+                              {r.roomId} ({r.location === 'Apartment Desa Jati 2' ? 'DJ2' : 'NSQ'} · {r.status}
+                              {r.currentStudentName ? ` — ${r.currentStudentName}` : ''})
+                            </option>
+                          ))}
+                        </optgroup>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={remappingRoomId !== null || !selectedTarget}
+                        onClick={() => void handleRemapOrphanRoom(entry.roomId)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <span>{isBusy ? 'Syncing...' : 'Deep Clean & Sync'}</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <select
-                      value={selectedTarget}
-                      disabled={remappingRoomId !== null}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setRemapError(null);
-                        setRemapTargets((prev) => ({
-                          ...prev,
-                          [entry.roomId]: val,
-                        }));
-                      }}
-                      aria-label={`Remap ${entry.roomId} to Valid Bed`}
-                      className="px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-900 min-w-[220px]"
-                    >
-                      <option value="">Remap to Valid Bed...</option>
-                      {allRoomsSorted.map((r) => (
-                        <option key={r.roomId} value={r.roomId}>
-                          {r.roomId} ({r.location === 'Apartment Desa Jati 2' ? 'DJ2' : 'NSQ'} · {r.status}
-                          {r.currentStudentName ? ` — ${r.currentStudentName}` : ''})
-                        </option>
+                  {entry.students.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {entry.students.map((stu) => (
+                        <div
+                          key={stu.studentId}
+                          className="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-50 border border-slate-200 text-[11px] text-slate-800"
+                        >
+                          <span className="font-semibold text-slate-900">
+                            {stu.fullName}
+                          </span>
+                          <span className="font-mono text-slate-500">
+                            ({stu.studentId})
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.25 rounded text-[10px] font-semibold border ${
+                              stu.status === 'Active'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : stu.status === 'Suspended'
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : 'bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {stu.status}
+                          </span>
+                          {stu.hasProfileRef && (
+                            <span className="px-1.5 py-0.25 rounded text-[10px] font-semibold bg-blue-50 text-blue-800 border border-blue-200">
+                              Profile
+                            </span>
+                          )}
+                          {stu.stayHistoryCount > 0 && (
+                            <span className="px-1.5 py-0.25 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 tabular-nums">
+                              Stay History ({stu.stayHistoryCount})
+                            </span>
+                          )}
+                          {stu.paymentCount > 0 && (
+                            <span className="px-1.5 py-0.25 rounded text-[10px] font-semibold bg-amber-50 text-amber-900 border border-amber-200 tabular-nums">
+                              Payments ({stu.paymentCount})
+                            </span>
+                          )}
+                          <span className="font-mono font-semibold text-slate-700 tabular-nums">
+                            {stu.paymentsTotalRM > 0
+                              ? formatRM(stu.paymentsTotalRM)
+                              : stu.monthlyFeeRM > 0
+                                ? `${formatRM(stu.monthlyFeeRM)}/mo`
+                                : 'RM 0.00'}
+                          </span>
+                        </div>
                       ))}
-                    </select>
-                    <button
-                      type="button"
-                      disabled={remappingRoomId !== null || !selectedTarget}
-                      onClick={() => void handleRemapOrphanRoom(entry.roomId)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <span>{isBusy ? 'Syncing...' : 'Fix & Sync'}</span>
-                    </button>
-                  </div>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500 italic">
+                      No resident profile linked to these records.
+                    </p>
+                  )}
                 </div>
               );
             })}
@@ -2879,6 +2934,24 @@ export function StudentsTab({
             {formatRM(totalFilteredArrears)}
           </strong>
         </span>
+        {orphanStudentFilter && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-blue-50 text-blue-900 border border-blue-200 font-semibold">
+              <span>
+                Filtered to Room ID: <span className="font-mono">{orphanStudentFilter.roomId}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setOrphanStudentFilter(null)}
+                className="inline-flex items-center gap-0.5 underline hover:text-blue-700 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span>Clear</span>
+              </button>
+            </span>
+          </>
+        )}
       </div>
 
       {/* Residents Table */}
@@ -2991,7 +3064,9 @@ export function StudentsTab({
                                 {st.assignedRoomId}
                               </p>
                               {rooms.length > 0 &&
-                                !validRoomIdSet.has(st.assignedRoomId.trim()) && (
+                                !validRoomIdSet.has(
+                                  normalizeRoomIdKey(st.assignedRoomId)
+                                ) && (
                                   <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-300 whitespace-nowrap">
                                     Not in Inventory
                                   </span>

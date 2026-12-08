@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   Check,
   Download,
@@ -13,6 +14,7 @@ import {
   Pencil,
   Plus,
   Printer,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -176,6 +178,7 @@ export function PaymentsTab({
   const [livePdfBlobUrl, setLivePdfBlobUrl] = useState<string | null>(null);
   const [modalPdfPreviewOpen, setModalPdfPreviewOpen] = useState(false);
   const [scanningProof, setScanningProof] = useState(false);
+  const [receiptParsedAmount, setReceiptParsedAmount] = useState<number | null>(null);
   const [aiScanInfo, setAiScanInfo] = useState<{
     status: 'verified' | 'warning';
     source?: 'pdf' | 'ai';
@@ -329,7 +332,6 @@ export function PaymentsTab({
 
   useEffect(() => {
     if (!prefillRequest) return;
-    const st = students.find((s) => s.studentId === prefillRequest.studentId);
     setFormError(null);
     setEditingPayment(null);
     setPrintingPayment(null);
@@ -339,13 +341,8 @@ export function PaymentsTab({
     setBillingMonth(getCurrentMonthISO());
     setRecordMode('Monthly Rent');
     setPaymentType('Monthly Rent');
-    setAmount(
-      prefillRequest.amount > 0
-        ? prefillRequest.amount.toFixed(2)
-        : st
-          ? String(calculateResidentBilling(st, payments).effectiveMonthlyFee)
-          : '250'
-    );
+    setAmount('');
+    setBulkLumpSumAmount('');
     setPaymentMethod('DuitNow QR');
     setBankRefNo('');
     setPaymentDate(getTodayISO());
@@ -358,6 +355,7 @@ export function PaymentsTab({
     setReceiptFileSize(null);
     setLivePdfBlobUrl(null);
     setModalPdfPreviewOpen(false);
+    setReceiptParsedAmount(null);
     setAiScanInfo(null);
     manualFieldEditsRef.current = { amount: false, paymentDate: false, bankRefNo: false };
     setShowAddModal(true);
@@ -469,6 +467,94 @@ export function PaymentsTab({
     payments,
     bulkLumpSumAmount,
     bulkStartingMonth,
+  ]);
+
+  const modalAmountMeta = useMemo(() => {
+    const round2 = (n: number) => Math.round((n || 0) * 100) / 100;
+    const activeBilling = activeModalStudent
+      ? studentBillingMap.get(activeModalStudent.studentId) ||
+        calculateResidentBilling(activeModalStudent, payments)
+      : null;
+
+    let currentOutstanding = 0;
+    if (activeBilling) {
+      if (recordMode === 'Deposit') {
+        currentOutstanding = Math.max(
+          0,
+          round2(activeBilling.expectedDeposit - activeBilling.depositPaid)
+        );
+      } else if (recordMode === 'Registration Fee') {
+        currentOutstanding = Math.max(
+          0,
+          round2(
+            activeBilling.expectedRegistrationFee - activeBilling.registrationFeePaid
+          )
+        );
+      } else if (recordMode === 'Deposit Refund') {
+        currentOutstanding = Math.max(0, activeBilling.depositPaid);
+      } else if (recordMode === 'Rent Refund') {
+        currentOutstanding = Math.max(0, activeBilling.totalRentPaid);
+      } else if (recordMode === 'First Registration Package') {
+        const depOS = Math.max(
+          0,
+          round2(activeBilling.expectedDeposit - activeBilling.depositPaid)
+        );
+        const regOS = Math.max(
+          0,
+          round2(
+            activeBilling.expectedRegistrationFee - activeBilling.registrationFeePaid
+          )
+        );
+        currentOutstanding = Math.max(
+          0,
+          round2(activeBilling.outstandingBalance + depOS + regOS)
+        );
+      } else {
+        currentOutstanding = Math.max(0, activeBilling.outstandingBalance);
+      }
+    }
+
+    const enteredAmount =
+      recordMode === 'Bulk Arrears / Multi-Month Rent'
+        ? Math.max(0, round2(Number(bulkLumpSumAmount) || 0))
+        : recordMode === 'First Registration Package'
+          ? pkgCombinedTotal
+          : Math.max(0, round2(Number(amount) || 0));
+
+    const hasEnteredValue =
+      recordMode === 'Bulk Arrears / Multi-Month Rent'
+        ? bulkLumpSumAmount.trim().length > 0
+        : recordMode === 'First Registration Package'
+          ? pkgCombinedTotal > 0
+          : amount.trim().length > 0;
+
+    const remainingOutstandingAfterPayment = Math.max(
+      0,
+      round2(currentOutstanding - enteredAmount)
+    );
+
+    const isReceiptMismatch =
+      receiptParsedAmount !== null &&
+      receiptParsedAmount > 0 &&
+      (!hasEnteredValue || Math.abs(enteredAmount - receiptParsedAmount) > 0.009);
+
+    return {
+      activeBilling,
+      currentOutstanding,
+      enteredAmount,
+      hasEnteredValue,
+      remainingOutstandingAfterPayment,
+      isReceiptMismatch,
+    };
+  }, [
+    activeModalStudent,
+    studentBillingMap,
+    payments,
+    recordMode,
+    bulkLumpSumAmount,
+    pkgCombinedTotal,
+    amount,
+    receiptParsedAmount,
   ]);
 
   const printingReceiptRows = useMemo(() => {
@@ -596,6 +682,7 @@ export function PaymentsTab({
     setReceiptFileSize(null);
     setLivePdfBlobUrl(null);
     setModalPdfPreviewOpen(false);
+    setReceiptParsedAmount(null);
     setAiScanInfo(null);
   };
 
@@ -636,6 +723,7 @@ export function PaymentsTab({
 
     setFormError(null);
     setAiScanInfo(null);
+    setReceiptParsedAmount(null);
 
     if (file.size > MAX_RECEIPT_FILE_BYTES) {
       setFormError(
@@ -741,16 +829,17 @@ export function PaymentsTab({
             ? bulkLumpSumAmount
             : amount;
 
-        if (
-          parsedAmount > 0 &&
-          (!currentAmountValue.trim() || !manualFieldEditsRef.current.amount)
-        ) {
-          if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
-            setBulkLumpSumAmount(parsedAmount.toFixed(2));
-          } else {
-            setAmount(parsedAmount.toFixed(2));
+        if (parsedAmount > 0) {
+          const lockedAmt = Math.round(parsedAmount * 100) / 100;
+          setReceiptParsedAmount(lockedAmt);
+          if (!currentAmountValue.trim() || !manualFieldEditsRef.current.amount) {
+            if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+              setBulkLumpSumAmount(lockedAmt.toFixed(2));
+            } else {
+              setAmount(lockedAmt.toFixed(2));
+            }
+            filledLabels.push(`Amount (${formatRM(lockedAmt)})`);
           }
-          filledLabels.push(`Amount (${formatRM(parsedAmount)})`);
         }
 
         if (
@@ -840,14 +929,15 @@ export function PaymentsTab({
         recordMode === 'Bulk Arrears / Multi-Month Rent'
           ? bulkLumpSumAmount
           : amount;
-      if (
-        extracted.amount > 0 &&
-        (!curAmtVal.trim() || !manualFieldEditsRef.current.amount)
-      ) {
-        if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
-          setBulkLumpSumAmount(extracted.amount.toFixed(2));
-        } else {
-          setAmount(extracted.amount.toFixed(2));
+      if (extracted.amount > 0) {
+        const lockedAmt = Math.round(extracted.amount * 100) / 100;
+        setReceiptParsedAmount(lockedAmt);
+        if (!curAmtVal.trim() || !manualFieldEditsRef.current.amount) {
+          if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+            setBulkLumpSumAmount(lockedAmt.toFixed(2));
+          } else {
+            setAmount(lockedAmt.toFixed(2));
+          }
         }
       }
       if (
@@ -897,38 +987,6 @@ export function PaymentsTab({
     }
   };
 
-  const getSuggestedAmountForResident = (
-    st: Student,
-    targetType: PaymentType
-  ): string | null => {
-    const billing =
-      studentBillingMap.get(st.studentId) || calculateResidentBilling(st, payments);
-    if (targetType === 'Monthly Rent' || targetType === 'Rent Refund') {
-      return billing.effectiveMonthlyFee > 0
-        ? String(billing.effectiveMonthlyFee)
-        : '';
-    }
-    if (targetType === 'Deposit') {
-      const remaining = Math.max(
-        0,
-        Math.round((billing.expectedDeposit - billing.depositPaid) * 100) / 100
-      );
-      return String(remaining);
-    }
-    if (targetType === 'Registration Fee') {
-      const remaining = Math.max(
-        0,
-        Math.round(
-          (billing.expectedRegistrationFee - billing.registrationFeePaid) * 100
-        ) / 100
-      );
-      return String(remaining);
-    }
-    if (targetType === 'Deposit Refund') {
-      return billing.depositPaid > 0 ? String(billing.depositPaid) : '';
-    }
-    return null;
-  };
 
   const populatePackageDefaults = (st: Student, targetMonth: string) => {
     const billing =
@@ -958,20 +1016,33 @@ export function PaymentsTab({
     );
   };
 
-  const populateBulkDefaults = (st: Student) => {
-    const billing =
-      studentBillingMap.get(st.studentId) || calculateResidentBilling(st, payments);
-    if (billing.outstandingBalance > 0.009) {
-      setBulkLumpSumAmount(billing.outstandingBalance.toFixed(2));
-    } else if (billing.effectiveMonthlyFee > 0.009) {
-      setBulkLumpSumAmount(billing.effectiveMonthlyFee.toFixed(2));
-    } else {
-      setBulkLumpSumAmount('');
-    }
+  const ensureBulkReceiptNo = () => {
     if (!bulkReceiptNo.trim()) {
       setBulkReceiptNo(
         generateReceiptNumber(bulkStartingMonth || getCurrentMonthISO(), payments)
       );
+    }
+  };
+
+  const handleUseReceiptAmount = () => {
+    if (receiptParsedAmount === null || receiptParsedAmount <= 0) return;
+    const formatted = receiptParsedAmount.toFixed(2);
+    manualFieldEditsRef.current.amount = false;
+    if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+      setBulkLumpSumAmount(formatted);
+    } else {
+      setAmount(formatted);
+    }
+  };
+
+  const handleFillFullOutstanding = () => {
+    if (modalAmountMeta.currentOutstanding <= 0.009) return;
+    const formatted = modalAmountMeta.currentOutstanding.toFixed(2);
+    manualFieldEditsRef.current.amount = true;
+    if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+      setBulkLumpSumAmount(formatted);
+    } else {
+      setAmount(formatted);
     }
   };
 
@@ -986,15 +1057,13 @@ export function PaymentsTab({
         ? checkInYM
         : billingMonth;
       setBillingMonth(targetMonth);
-      populatePackageDefaults(st, targetMonth);
-    } else if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
-      populateBulkDefaults(st);
-    } else {
-      const suggested = getSuggestedAmountForResident(st, recordMode as PaymentType);
-      if (suggested !== null) {
-        setAmount(suggested);
+      if (receiptParsedAmount === null) {
+        populatePackageDefaults(st, targetMonth);
       }
+    } else if (recordMode === 'Bulk Arrears / Multi-Month Rent') {
+      ensureBulkReceiptNo();
     }
+    // Never overwrite `amount` or `bulkLumpSumAmount` with student outstanding balance on selection.
   };
 
   const handleClearSelectedResident = () => {
@@ -1032,28 +1101,24 @@ export function PaymentsTab({
           ? checkInYM
           : billingMonth;
         setBillingMonth(targetMonth);
-        populatePackageDefaults(st, targetMonth);
+        if (receiptParsedAmount === null) {
+          populatePackageDefaults(st, targetMonth);
+        }
       }
       return;
     }
 
     if (nextMode === 'Bulk Arrears / Multi-Month Rent') {
-      if (!bulkReceiptNo.trim()) {
-        setBulkReceiptNo(
-          generateReceiptNumber(bulkStartingMonth || getCurrentMonthISO(), payments)
-        );
-      }
-      if (st) {
-        populateBulkDefaults(st);
+      ensureBulkReceiptNo();
+      if (receiptParsedAmount !== null && receiptParsedAmount > 0 && !bulkLumpSumAmount.trim()) {
+        setBulkLumpSumAmount(receiptParsedAmount.toFixed(2));
       }
       return;
     }
 
     setPaymentType(nextMode as PaymentType);
-    if (!st) return;
-    const suggested = getSuggestedAmountForResident(st, nextMode as PaymentType);
-    if (suggested !== null) {
-      setAmount(suggested);
+    if (receiptParsedAmount !== null && receiptParsedAmount > 0 && !amount.trim()) {
+      setAmount(receiptParsedAmount.toFixed(2));
     }
   };
 
@@ -2485,14 +2550,53 @@ export function PaymentsTab({
                           </span>
                         </div>
                       </div>
+
+                      {receiptParsedAmount !== null && receiptParsedAmount > 0 && (
+                        <div
+                          className={`rounded-lg border p-2.5 text-xs space-y-1.5 ${
+                            modalAmountMeta.isReceiptMismatch
+                              ? 'bg-red-50 border-red-300 text-red-900'
+                              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-semibold">
+                              Receipt Amount: {formatRM(receiptParsedAmount)}
+                            </span>
+                            <span className="font-mono font-semibold tabular-nums">
+                              Combined Package: {formatRM(pkgCombinedTotal)}
+                            </span>
+                          </div>
+                          {modalAmountMeta.isReceiptMismatch && (
+                            <p className="flex items-center gap-1.5 font-medium text-red-800">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                Warning: Combined package total ({formatRM(pkgCombinedTotal)}) differs from the parsed receipt amount ({formatRM(receiptParsedAmount)}). Verify portions before saving.
+                              </span>
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ) : recordMode === 'Bulk Arrears / Multi-Month Rent' ? (
                     <div className="space-y-3 sm:space-y-4">
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
                         <div>
-                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
-                            Lump-Sum Amount (RM) <span className="text-red-600">*</span>
-                          </label>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <label className="block text-xs sm:text-sm font-medium text-slate-700">
+                              Lump-Sum Amount (RM) <span className="text-red-600">*</span>
+                            </label>
+                            {receiptParsedAmount === null &&
+                              modalAmountMeta.currentOutstanding > 0.009 && (
+                                <button
+                                  type="button"
+                                  onClick={handleFillFullOutstanding}
+                                  className="text-[11px] font-semibold text-blue-900 hover:text-blue-700 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+                                >
+                                  Fill Full Outstanding ({formatRM(modalAmountMeta.currentOutstanding)})
+                                </button>
+                              )}
+                          </div>
                           <input
                             type="number"
                             required
@@ -2504,8 +2608,12 @@ export function PaymentsTab({
                               manualFieldEditsRef.current.amount = true;
                               setBulkLumpSumAmount(e.target.value);
                             }}
-                            placeholder="e.g. 750.00"
-                            className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            placeholder="Enter exact RM paid"
+                            className={`w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums border rounded-lg focus:outline-none ${
+                              modalAmountMeta.isReceiptMismatch
+                                ? 'border-red-400 bg-red-50/40 focus:border-red-600'
+                                : 'border-slate-200 focus:border-blue-900'
+                            }`}
                           />
                         </div>
                         <div>
@@ -2538,6 +2646,62 @@ export function PaymentsTab({
                           </select>
                         </div>
                       </div>
+
+                      {(receiptParsedAmount !== null || activeModalStudent) && (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                              {receiptParsedAmount !== null && receiptParsedAmount > 0 && (
+                                <span className="inline-flex items-center gap-2 font-semibold text-slate-900 font-mono tabular-nums">
+                                  <span>Receipt Amount: {formatRM(receiptParsedAmount)}</span>
+                                  {modalAmountMeta.isReceiptMismatch && (
+                                    <button
+                                      type="button"
+                                      onClick={handleUseReceiptAmount}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-sans font-semibold text-blue-900 bg-white border border-blue-300 hover:bg-blue-50 rounded cursor-pointer"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                      <span>Use Receipt Amount</span>
+                                    </button>
+                                  )}
+                                </span>
+                              )}
+                              {activeModalStudent && (
+                                <span className="font-medium text-slate-700 tabular-nums">
+                                  Remaining Outstanding After This Payment:{' '}
+                                  <strong className="font-mono text-slate-900">
+                                    {formatRM(modalAmountMeta.remainingOutstandingAfterPayment)}
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {modalAmountMeta.isReceiptMismatch && receiptParsedAmount !== null && (
+                            <div className="flex items-start justify-between gap-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2.5 text-xs text-red-800">
+                              <div className="flex items-start gap-2">
+                                <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                                <div>
+                                  <p className="font-bold text-red-900">
+                                    Amount Mismatch Warning
+                                  </p>
+                                  <p>
+                                    Entered amount ({formatRM(modalAmountMeta.enteredAmount)}) differs from the uploaded receipt amount ({formatRM(receiptParsedAmount)}). Confirm or reset before saving so the student&apos;s balance is not overstated or wiped out.
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={handleUseReceiptAmount}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-red-900 bg-white border border-red-300 hover:bg-red-100 rounded-md cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Use Receipt Amount</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {bulkAllocationPreview ? (
                         <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:p-4 space-y-2.5">
@@ -2608,16 +2772,29 @@ export function PaymentsTab({
                     <>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                         <div>
-                          <label className="block text-xs sm:text-sm font-medium text-slate-700 mb-1">
-                            {recordMode === 'Rent Refund' ||
-                            recordMode === 'Deposit Refund'
-                              ? 'Refund Amount (RM)'
-                              : 'Amount (RM)'}
-                          </label>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <label className="block text-xs sm:text-sm font-medium text-slate-700">
+                              {recordMode === 'Rent Refund' ||
+                              recordMode === 'Deposit Refund'
+                                ? 'Refund Amount (RM)'
+                                : 'Amount (RM)'}{' '}
+                              <span className="text-red-600">*</span>
+                            </label>
+                            {receiptParsedAmount === null &&
+                              modalAmountMeta.currentOutstanding > 0.009 && (
+                                <button
+                                  type="button"
+                                  onClick={handleFillFullOutstanding}
+                                  className="text-[11px] font-semibold text-blue-900 hover:text-blue-700 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+                                >
+                                  Fill Full Outstanding ({formatRM(modalAmountMeta.currentOutstanding)})
+                                </button>
+                              )}
+                          </div>
                           <input
                             type="number"
                             required
-                            min={0}
+                            min={0.01}
                             max={50000}
                             step="0.01"
                             value={amount}
@@ -2625,7 +2802,12 @@ export function PaymentsTab({
                               manualFieldEditsRef.current.amount = true;
                               setAmount(e.target.value);
                             }}
-                            className="w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-900"
+                            placeholder="Enter exact RM paid"
+                            className={`w-full px-3 py-2 text-xs sm:text-sm font-mono tabular-nums border rounded-lg focus:outline-none ${
+                              modalAmountMeta.isReceiptMismatch
+                                ? 'border-red-400 bg-red-50/40 focus:border-red-600'
+                                : 'border-slate-200 focus:border-blue-900'
+                            }`}
                           />
                         </div>
                         <div>
@@ -2645,6 +2827,62 @@ export function PaymentsTab({
                           </select>
                         </div>
                       </div>
+
+                      {(receiptParsedAmount !== null || activeModalStudent) && (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                              {receiptParsedAmount !== null && receiptParsedAmount > 0 && (
+                                <span className="inline-flex items-center gap-2 font-semibold text-slate-900 font-mono tabular-nums">
+                                  <span>Receipt Amount: {formatRM(receiptParsedAmount)}</span>
+                                  {modalAmountMeta.isReceiptMismatch && (
+                                    <button
+                                      type="button"
+                                      onClick={handleUseReceiptAmount}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-sans font-semibold text-blue-900 bg-white border border-blue-300 hover:bg-blue-50 rounded cursor-pointer"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                      <span>Use Receipt Amount</span>
+                                    </button>
+                                  )}
+                                </span>
+                              )}
+                              {activeModalStudent && recordMode !== 'Rent Refund' && (
+                                <span className="font-medium text-slate-700 tabular-nums">
+                                  Remaining Outstanding After This Payment:{' '}
+                                  <strong className="font-mono text-slate-900">
+                                    {formatRM(modalAmountMeta.remainingOutstandingAfterPayment)}
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {modalAmountMeta.isReceiptMismatch && receiptParsedAmount !== null && (
+                            <div className="flex items-start justify-between gap-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2.5 text-xs text-red-800">
+                              <div className="flex items-start gap-2">
+                                <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                                <div>
+                                  <p className="font-bold text-red-900">
+                                    Amount Mismatch Warning
+                                  </p>
+                                  <p>
+                                    Entered amount ({formatRM(modalAmountMeta.enteredAmount)}) differs from the uploaded receipt amount ({formatRM(receiptParsedAmount)}). Confirm or reset before saving so the student&apos;s balance is not overstated or wiped out.
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={handleUseReceiptAmount}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-red-900 bg-white border border-red-300 hover:bg-red-100 rounded-md cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Use Receipt Amount</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {installmentPreview && (
                         <div

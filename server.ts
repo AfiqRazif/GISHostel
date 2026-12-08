@@ -65,7 +65,7 @@ async function startServer() {
           text: [
             'Extract payment details from this Malaysian bank transfer, DuitNow QR, FPX, Maybank2u, CIMB Clicks, Bank Islam, or cash receipt slip (image or PDF).',
             'Return accurate values:',
-            '- amount: numeric value in Malaysian Ringgit (RM), e.g. 250 or 125.50 (0 if unreadable).',
+            '- amount: strictly the actual transferred/paid amount in Malaysian Ringgit (RM), e.g. 250 or 125.50, adjacent to labels such as Amount, Transfer Amount, Payment Amount, Jumlah, or Total Paid. NEVER extract Available Balance, Current Balance, Ledger Balance, Reference IDs, account numbers, or timestamps (return 0 if unreadable).',
             '- transactionDate: ISO date YYYY-MM-DD (empty string if unreadable).',
             '- billingMonth: YYYY-MM derived from the transaction date or stated rental month (empty string if unreadable).',
             '- paymentMethod: strictly one of "DuitNow QR", "Online Transfer", or "Cash". Use "DuitNow QR" if DuitNow QR is shown, "Online Transfer" for Maybank/CIMB/Bank Islam/RHB/FPX/IBG/DuitNow Transfer, or "Cash" for cash slips.',

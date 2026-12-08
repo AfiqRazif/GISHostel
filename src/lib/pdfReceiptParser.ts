@@ -176,58 +176,66 @@ export async function renderPdfFirstPageToJpegDataUrl(
   }
 }
 
-function extractAmountFromText(lines: string[], fullText: string): number {
+function extractAmountFromText(lines: string[]): number {
   const parseNumeric = (raw: string): number => {
     const num = Number.parseFloat(raw.replace(/,/g, ''));
-    return Number.isFinite(num) && num > 0 && num <= 50000 ? Math.round(num * 100) / 100 : 0;
+    return Number.isFinite(num) && num > 0 && num <= 50000
+      ? Math.round(num * 100) / 100
+      : 0;
   };
 
-  // 1. Prioritize explicitly labeled amount lines (Maybank2u, CIMB, DuitNow, Bank Islam)
-  const amountLineRegex =
-    /(?:total\s*amount|transaction\s*amount|transfer\s*amount|payment\s*amount|amount\s*paid|amount)\s*[:\-]?\s*(?:RM|MYR)?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})|[0-9]+(?:\.[0-9]{1,2}))/i;
+  // Never extract amounts from balance, fee, tax, or transfer limit lines
+  const ignoredLineRegex =
+    /(?:available\s*balance|current\s*balance|ledger\s*balance|closing\s*balance|opening\s*balance|ending\s*balance|account\s*balance|baki\s*(?:semasa|tersedia|akaun|lejar)|service\s*fee|processing\s*fee|bank\s*charges|charges|gst|sst|daily\s*limit|transfer\s*limit|limit\b)/i;
 
+  // Strict two-decimal RM/MYR currency pattern (comma-grouped thousands or exact RM/MYR-prefixed 4-5 digit transfer amounts)
+  const strictLabeledAmountRegex =
+    /(?:total\s*paid|total\s*amount|transaction\s*amount|transfer\s*amount|payment\s*amount|amount\s*paid|jumlah(?:\s*(?:bayaran|pindahan|dibayar))?|amount)\s*[:\-]?\s*(?:RM|MYR)\s*([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2}|[0-9]{4,5}\.[0-9]{2})(?!\d)/i;
+
+  const strictCurrencyRegex =
+    /\b(?:RM|MYR)\s*([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})(?!\d)/i;
+
+  const strictLabelOnlyRegex =
+    /^(?:total\s*paid|total\s*amount|transaction\s*amount|transfer\s*amount|payment\s*amount|amount\s*paid|jumlah(?:\s*(?:bayaran|pindahan|dibayar))?|amount)(?:\s*\((?:RM|MYR)\))?\s*[:\-]?$/i;
+
+  // 1. Prioritize explicitly labeled transfer/payment amount lines (Maybank2u, CIMB, DuitNow, Bank Islam)
   for (const line of lines) {
-    if (/(?:service\s*fee|charges|gst|sst|balance|limit)/i.test(line)) continue;
-    const m = line.match(amountLineRegex);
+    if (ignoredLineRegex.test(line)) continue;
+    const m = line.match(strictLabeledAmountRegex);
     if (m?.[1]) {
       const val = parseNumeric(m[1]);
       if (val > 0) return val;
     }
   }
 
-  // 2. Look for "Amount" label on one line followed by RM/MYR value on same or next line
+  // 2. Look for a transfer amount label on line i followed by strict RM/MYR two-decimal value on line i+1
   for (let i = 0; i < lines.length; i += 1) {
-    if (/^(?:total\s*)?(?:transaction\s*|transfer\s*|payment\s*)?amount\s*[:\-]?$/i.test(lines[i])) {
+    if (ignoredLineRegex.test(lines[i])) continue;
+    if (strictLabelOnlyRegex.test(lines[i])) {
       const nextLine = lines[i + 1] || '';
-      const nextMatch = nextLine.match(
-        /^(?:RM|MYR)?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})|[0-9]+(?:\.[0-9]{1,2}))\b/i
-      );
-      if (nextMatch?.[1]) {
-        const val = parseNumeric(nextMatch[1]);
-        if (val > 0) return val;
+      if (!ignoredLineRegex.test(nextLine)) {
+        const nextMatch = nextLine.match(
+          /^(?:RM|MYR)\s*([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2}|[0-9]{4,5}\.[0-9]{2})(?!\d)/i
+        );
+        if (nextMatch?.[1]) {
+          const val = parseNumeric(nextMatch[1]);
+          if (val > 0) return val;
+        }
       }
     }
   }
 
-  // 3. Fallback: RM / MYR currency tokens anywhere outside fee/balance lines
-  const currencyRegex =
-    /\b(?:RM|MYR)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})|[0-9]+(?:\.[0-9]{2}))\b/gi;
+  // 3. Fallback: strict RM/MYR two-decimal currency tokens on non-balance, non-fee lines
   for (const line of lines) {
-    if (/(?:service\s*fee|charges|gst|sst|available\s*balance|current\s*balance)/i.test(line)) {
-      continue;
-    }
-    const m = currencyRegex.exec(line);
-    currencyRegex.lastIndex = 0;
+    if (ignoredLineRegex.test(line)) continue;
+    const m = line.match(strictCurrencyRegex);
     if (m?.[1]) {
       const val = parseNumeric(m[1]);
       if (val > 0) return val;
     }
   }
 
-  const globalMatch = fullText.match(
-    /\b(?:RM|MYR)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})|[0-9]+(?:\.[0-9]{2}))\b/i
-  );
-  return globalMatch?.[1] ? parseNumeric(globalMatch[1]) : 0;
+  return 0;
 }
 
 function extractRefFromText(lines: string[]): string {
@@ -351,7 +359,7 @@ export function parseBankPdfReceiptText(rawText: string): ParsedPdfReceiptResult
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter(Boolean);
 
-  const amount = extractAmountFromText(lines, rawText);
+  const amount = extractAmountFromText(lines);
   const bankRefNo = extractRefFromText(lines);
   const transactionDate = extractDateFromText(lines, rawText);
   const billingMonth = transactionDate ? transactionDate.slice(0, 7) : '';

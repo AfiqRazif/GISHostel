@@ -4222,6 +4222,7 @@ export function computeBulkArrearsAllocation(
   asOfDate = getTodayISO()
 ): BulkArrearsAllocationResult {
   const cleanCash = Math.max(0, round2(lumpSumAmount));
+  const targetTotalSen = Math.round(cleanCash * 100);
   const ledger = getStudentMonthlyLedger(student, payments, asOfDate);
   const billing = calculateStudentBilling(student, payments, asOfDate);
 
@@ -4231,28 +4232,30 @@ export function computeBulkArrearsAllocation(
   );
 
   const items: BulkArrearsAllocationItem[] = [];
-  let remaining = cleanCash;
-  let arrearsClearedTotal = 0;
+  let remainingSen = targetTotalSen;
+  let arrearsClearedSen = 0;
 
   for (const row of openRows) {
-    if (remaining <= 0.009) break;
-    const alloc = round2(Math.min(remaining, row.balance));
-    if (alloc <= 0.009) continue;
-    const remainingAfter = Math.max(0, round2(row.balance - alloc));
+    if (remainingSen <= 0) break;
+    const rowBalSen = Math.max(0, Math.round(row.balance * 100));
+    if (rowBalSen <= 0) continue;
+    const allocSen = Math.min(remainingSen, rowBalSen);
+    if (allocSen <= 0) continue;
+    const remainingAfterSen = Math.max(0, rowBalSen - allocSen);
     items.push({
       month: row.month,
-      amount: alloc,
-      tag: remainingAfter <= 0.009 ? 'Cleared' : 'Partial',
+      amount: allocSen / 100,
+      tag: remainingAfterSen === 0 ? 'Cleared' : 'Partial',
       priorExpected: row.expected,
       priorPaid: row.paid,
-      remainingAfter,
+      remainingAfter: remainingAfterSen / 100,
       isCarryForward: false,
     });
-    arrearsClearedTotal = round2(arrearsClearedTotal + alloc);
-    remaining = round2(remaining - alloc);
+    arrearsClearedSen += allocSen;
+    remainingSen -= allocSen;
   }
 
-  if (remaining > 0.009) {
+  if (remainingSen > 0) {
     const billedOnly = ledger.filter((r) => !r.isAdvanceMonth);
     const latestBilledYM =
       billedOnly.length > 0
@@ -4276,74 +4279,95 @@ export function computeBulkArrearsAllocation(
         : billing.standardRoomRate > 0.009
           ? billing.standardRoomRate
           : 0;
+    const monthlyCapacitySen = Math.max(0, Math.round(monthlyCapacity * 100));
 
     // Distribute any existing advanceCredit forward month-by-month starting after latestBilledYM
-    let existingAdvancePool = round2(
-      ledger
-        .filter((r) => r.isAdvanceMonth)
-        .reduce((sum, r) => sum + (r.advanceCredit ?? r.paid), 0)
+    let existingAdvanceSen = Math.max(
+      0,
+      Math.round(
+        ledger
+          .filter((r) => r.isAdvanceMonth)
+          .reduce((sum, r) => sum + (r.advanceCredit ?? r.paid), 0) * 100
+      )
     );
-    const existingPaidByMonth = new Map<string, number>();
-    if (existingAdvancePool > 0.009 && monthlyCapacity > 0.009) {
+    const existingPaidSenByMonth = new Map<string, number>();
+    if (existingAdvanceSen > 0 && monthlyCapacitySen > 0) {
       let advCursor = addMonthsYM(latestBilledYM, 1);
       let advGuard = 0;
-      while (existingAdvancePool > 0.009 && advGuard < 24) {
-        const slice = Math.min(monthlyCapacity, existingAdvancePool);
-        existingPaidByMonth.set(advCursor, round2(slice));
-        existingAdvancePool = round2(existingAdvancePool - slice);
+      while (existingAdvanceSen > 0 && advGuard < 24) {
+        const sliceSen = Math.min(monthlyCapacitySen, existingAdvanceSen);
+        existingPaidSenByMonth.set(advCursor, sliceSen);
+        existingAdvanceSen -= sliceSen;
         advCursor = addMonthsYM(advCursor, 1);
         advGuard += 1;
       }
-    } else if (existingAdvancePool > 0.009) {
-      existingPaidByMonth.set(
+    } else if (existingAdvanceSen > 0) {
+      existingPaidSenByMonth.set(
         addMonthsYM(latestBilledYM, 1),
-        existingAdvancePool
+        existingAdvanceSen
       );
     }
 
     let guard = 0;
-    while (remaining > 0.009 && guard < 24) {
-      if (monthlyCapacity <= 0.009 || guard === 23) {
-        const priorPaid = existingPaidByMonth.get(cursorYM) ?? 0;
+    while (remainingSen > 0 && guard < 24) {
+      if (monthlyCapacitySen <= 0 || guard === 23) {
+        const priorPaid = (existingPaidSenByMonth.get(cursorYM) ?? 0) / 100;
         items.push({
           month: cursorYM,
-          amount: round2(remaining),
+          amount: remainingSen / 100,
           tag: 'Carry-Forward Credit',
           priorExpected: 0,
           priorPaid,
           remainingAfter: 0,
           isCarryForward: true,
         });
-        remaining = 0;
+        remainingSen = 0;
         break;
       }
 
-      const priorPaid = existingPaidByMonth.get(cursorYM) ?? 0;
-      const capacityLeft = Math.max(0, round2(monthlyCapacity - priorPaid));
-      if (capacityLeft <= 0.009) {
+      const priorPaidSen = existingPaidSenByMonth.get(cursorYM) ?? 0;
+      const capacityLeftSen = Math.max(0, monthlyCapacitySen - priorPaidSen);
+      if (capacityLeftSen <= 0) {
         cursorYM = addMonthsYM(cursorYM, 1);
         guard += 1;
         continue;
       }
 
-      const alloc =
-        remaining > capacityLeft ? round2(capacityLeft) : round2(remaining);
+      const allocSen = Math.min(remainingSen, capacityLeftSen);
       items.push({
         month: cursorYM,
-        amount: alloc,
+        amount: allocSen / 100,
         tag: 'Carry-Forward Credit',
         priorExpected: 0,
-        priorPaid,
+        priorPaid: priorPaidSen / 100,
         remainingAfter: 0,
         isCarryForward: true,
       });
-      remaining = round2(remaining - alloc);
+      remainingSen -= allocSen;
       cursorYM = addMonthsYM(cursorYM, 1);
       guard += 1;
     }
   }
 
+  const totalAllocatedSen = items.reduce(
+    (s, i) => s + Math.round(i.amount * 100),
+    0
+  );
+  if (items.length > 0 && totalAllocatedSen !== targetTotalSen) {
+    const diffSen = targetTotalSen - totalAllocatedSen;
+    const lastIdx = items.length - 1;
+    const adjustedSen = Math.max(
+      0,
+      Math.round(items[lastIdx].amount * 100) + diffSen
+    );
+    items[lastIdx] = {
+      ...items[lastIdx],
+      amount: adjustedSen / 100,
+    };
+  }
+
   const totalAllocated = round2(items.reduce((s, i) => s + i.amount, 0));
+  const arrearsClearedTotal = round2(arrearsClearedSen / 100);
   const carryForwardTotal = round2(
     items.filter((i) => i.isCarryForward).reduce((s, i) => s + i.amount, 0)
   );
@@ -4581,6 +4605,14 @@ export async function createBulkArrearsPayment(
   );
   if (allocation.items.length === 0) {
     throw new Error('Unable to allocate lump-sum amount across billing months.');
+  }
+  const allocatedSum = round2(
+    allocation.items.reduce((sum, item) => sum + item.amount, 0)
+  );
+  if (Math.abs(allocatedSum - cleanTotal) > 0.009) {
+    throw new Error(
+      `Allocation mismatch: allocated month total (${formatRM(allocatedSum)}) does not match exact payment amount (${formatRM(cleanTotal)}).`
+    );
   }
 
   const rawCustomReceipt = (input.customReceiptNo || '')

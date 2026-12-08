@@ -7163,14 +7163,14 @@ export function StudentsTab({
                   <div
                     className={`${
                       previewDemandNotice
-                        ? 'block bg-white border border-slate-200 rounded-lg p-6'
+                        ? 'block bg-white border border-slate-200 rounded-lg p-5'
                         : 'hidden print:block'
-                    } text-slate-900 space-y-5 text-xs`}
+                    } text-slate-900 space-y-3.5 print:space-y-3 text-xs`}
                   >
                     {/* Official Letterhead */}
-                    <div className="flex items-start justify-between gap-4 border-b-2 border-slate-900 pb-3.5">
+                    <div className="flex items-start justify-between gap-4 border-b-2 border-slate-900 pb-2.5">
                       <div className="flex items-start gap-3">
-                        <div className="w-10 h-10 rounded-lg bg-blue-900 text-white flex items-center justify-center shrink-0">
+                        <div className="w-9 h-9 rounded-lg bg-blue-900 text-white flex items-center justify-center shrink-0">
                           <Building2 className="w-5 h-5" />
                         </div>
                         <div>
@@ -7196,15 +7196,15 @@ export function StudentsTab({
                     </div>
 
                     {/* Title */}
-                    <div className="text-center border border-slate-300 bg-slate-50 py-2 px-3 rounded">
+                    <div className="text-center border border-slate-300 bg-slate-50 py-1.5 px-3 rounded">
                       <h3 className="font-display text-sm font-bold tracking-wide uppercase text-slate-900">
                         NOTICE OF OUTSTANDING HOSTEL RENTAL &amp; STATEMENT OF ACCOUNT
                       </h3>
                     </div>
 
                     {/* Addressee Block */}
-                    <div className="grid grid-cols-2 gap-4 border border-slate-200 rounded p-3.5">
-                      <div className="space-y-1">
+                    <div className="grid grid-cols-2 gap-4 border border-slate-200 rounded p-2.5">
+                      <div className="space-y-0.5">
                         <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                           Addressed To Resident
                         </p>
@@ -7224,7 +7224,7 @@ export function StudentsTab({
                           </span>
                         </p>
                       </div>
-                      <div className="space-y-1 text-right">
+                      <div className="space-y-0.5 text-right">
                         <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                           Tenancy &amp; Unit Details
                         </p>
@@ -7256,25 +7256,25 @@ export function StudentsTab({
                     ) : (
                       <>
                         {/* Simplified 3-Column Unpaid & Incomplete Months Table */}
-                        <div className="space-y-1.5">
+                        <div className="space-y-1">
                           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
                             Unpaid &amp; Incomplete Rental Months
                           </p>
                           {statementUnpaidRows.length === 0 ? (
-                            <div className="p-3 border border-emerald-300 bg-emerald-50 rounded text-emerald-900 font-semibold">
+                            <div className="p-2.5 border border-emerald-300 bg-emerald-50 rounded text-emerald-900 font-semibold">
                               Monthly Hostel Rental Payments Are Up to Date — RM 0.00 Rental Outstanding
                             </div>
                           ) : (
                             <table className="w-full text-left border-collapse border border-slate-300 text-xs">
                               <thead>
                                 <tr className="bg-slate-100 border-b border-slate-300 text-slate-700 font-semibold">
-                                  <th className="py-2 px-3 border-r border-slate-200">
+                                  <th className="py-1.5 px-2.5 border-r border-slate-200">
                                     Unpaid Month
                                   </th>
-                                  <th className="py-2 px-3 border-r border-slate-200">
+                                  <th className="py-1.5 px-2.5 border-r border-slate-200">
                                     Payment Status
                                   </th>
-                                  <th className="py-2 px-3 text-right">
+                                  <th className="py-1.5 px-2.5 text-right">
                                     Amount Owed (RM)
                                   </th>
                                 </tr>
@@ -7284,20 +7284,20 @@ export function StudentsTab({
                                   const isPartial = row.paid > 0.009;
                                   return (
                                     <tr key={row.month}>
-                                      <td className="py-2 px-3 border-r border-slate-200">
-                                        <p className="font-semibold text-slate-900">
+                                      <td className="py-1.5 px-2.5 border-r border-slate-200">
+                                        <p className="font-semibold text-slate-900 leading-tight">
                                           {formatMonthFullLabel(row.month)}
                                         </p>
-                                        <p className="text-[10px] font-mono text-slate-500">
+                                        <p className="text-[10px] font-mono text-slate-500 leading-tight">
                                           Unit: {row.roomId || 'Room Unassigned'}
                                         </p>
                                       </td>
-                                      <td className="py-2 px-3 border-r border-slate-200 font-medium text-slate-800">
+                                      <td className="py-1.5 px-2.5 border-r border-slate-200 font-medium text-slate-800">
                                         {isPartial
                                           ? `Incomplete (Paid ${formatRM(row.paid)} of ${formatRM(row.expected)})`
                                           : 'Unpaid'}
                                       </td>
-                                      <td className="py-2 px-3 text-right font-mono font-bold tabular-nums text-slate-900 whitespace-nowrap">
+                                      <td className="py-1.5 px-2.5 text-right font-mono font-bold tabular-nums text-slate-900 whitespace-nowrap">
                                         {formatRM(row.balance)}
                                       </td>
                                     </tr>
@@ -7308,11 +7308,11 @@ export function StudentsTab({
                                 <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-slate-900">
                                   <td
                                     colSpan={2}
-                                    className="py-2 px-3 text-right text-[11px] uppercase tracking-wide border-r border-slate-200"
+                                    className="py-1.5 px-2.5 text-right text-[11px] uppercase tracking-wide border-r border-slate-200"
                                   >
                                     Total Rental Outstanding (RM)
                                   </td>
-                                  <td className="py-2 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap">
+                                  <td className="py-1.5 px-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap">
                                     {formatRM(statementBilling.outstandingBalance)}
                                   </td>
                                 </tr>
@@ -7323,7 +7323,7 @@ export function StudentsTab({
 
                         {/* Other Pending Fees (Deposit / Reg. Fee) */}
                         {hasOtherPendingFees && (
-                          <div className="border border-slate-300 bg-slate-50 rounded p-3 space-y-1.5 text-[11px]">
+                          <div className="border border-slate-300 bg-slate-50 rounded p-2.5 space-y-1 text-[11px]">
                             <p className="font-bold uppercase tracking-wider text-slate-700">
                               Other Pending Fees
                             </p>
@@ -7351,7 +7351,7 @@ export function StudentsTab({
                         )}
 
                         {/* Prominent Total Amount Payable Box */}
-                        <div className="border-2 border-slate-900 bg-slate-100 rounded px-4 py-3 flex items-center justify-between gap-4">
+                        <div className="border-2 border-slate-900 bg-slate-100 rounded px-3.5 py-2.5 flex items-center justify-between gap-4">
                           <span className="font-display text-xs font-bold uppercase tracking-wide text-slate-900">
                             Total Amount Payable (RM)
                           </span>
@@ -7361,7 +7361,7 @@ export function StudentsTab({
                         </div>
 
                         {/* Payment Instructions */}
-                        <div className="border border-slate-200 rounded p-3 bg-slate-50/70 space-y-1 text-[11px] text-slate-700">
+                        <div className="border border-slate-200 rounded p-2.5 bg-slate-50/70 space-y-1 text-[11px] text-slate-700">
                           <p className="font-bold text-slate-900 uppercase tracking-wide">
                             Payment Instructions
                           </p>
@@ -7378,24 +7378,44 @@ export function StudentsTab({
                             in the transaction reference, and submit your payment slip to the GIS Nilai Hostel Administration Office for Official Receipt issuance.
                           </p>
                         </div>
+
+                        {/* Formal Warning Callout Box: Consequences of Non-Payment */}
+                        <div className="border-l-4 border-red-700 bg-red-50/60 p-3 text-xs text-slate-900 rounded-r space-y-1 break-inside-avoid">
+                          <p className="font-bold uppercase tracking-wide text-red-900">
+                            IMPORTANT NOTICE — CONSEQUENCES OF NON-PAYMENT
+                          </p>
+                          <p className="text-[11px] leading-snug text-slate-800">
+                            Please be advised that failure to settle the total outstanding amount stated above (or to arrange an approved repayment schedule with the Hostel Administration) on or before the due date may result in administrative action by Global Institute of Studies (GIS), including:
+                          </p>
+                          <ul className="list-disc pl-5 space-y-0.5 text-[11px] leading-snug text-slate-800">
+                            <li>
+                              <strong>Bar from sitting for examinations / final assessments</strong> and withholding of examination slips;
+                            </li>
+                            <li>
+                              <strong>Withholding of academic results, transcripts, completion certificates, and official verification letters</strong> until full settlement is confirmed; and
+                            </li>
+                            <li>
+                              <strong>Revocation of hostel accommodation privileges</strong> and forfeiture of security deposit in accordance with hostel regulations.
+                            </li>
+                          </ul>
+                        </div>
                       </>
                     )}
 
-                    {/* Single Prepared By Signature Block */}
-                    <div className="pt-8 flex justify-start">
-                      <div className="w-64 space-y-1 text-[11px] text-slate-700">
-                        <p className="font-bold uppercase tracking-wider text-slate-500">
-                          Prepared By
+                    {/* Closing & Hostel Administration Contact Block */}
+                    <div className="pt-2 border-t border-slate-200 flex items-end justify-between gap-4 text-[11px] text-slate-700 break-inside-avoid">
+                      <div className="space-y-0.5">
+                        <p className="font-semibold text-slate-900">
+                          GIS Nilai Hostel Administration &amp; Student Finance Office
                         </p>
-                        <div className="h-10 border-b border-slate-400" />
-                        <p className="font-semibold text-slate-900 pt-1">
-                          {staffName || staffEmail}
-                        </p>
-                        <p className="text-slate-600">{staffRole}</p>
-                        <p className="font-mono text-slate-500">
-                          Date: {todayISO}
+                        <p className="text-slate-600">
+                          Issued by: {staffName || staffEmail} ({staffRole}) ·{' '}
+                          <span className="font-mono">Date: {todayISO}</span>
                         </p>
                       </div>
+                      <p className="text-[10px] text-slate-500 text-right shrink-0">
+                        Computer-generated official notice. Please retain for payment verification.
+                      </p>
                     </div>
                   </div>
                 );

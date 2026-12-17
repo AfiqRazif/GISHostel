@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
   Eye,
   FileSpreadsheet,
   FileText,
@@ -101,6 +102,16 @@ import {
   updateStudentRecord,
   updateStudentUpfrontFees,
 } from '../lib/hostelService';
+import {
+  buildResidenceRosterDataset,
+  exportResidenceRosterCsv,
+  exportResidenceRosterExcel,
+  formatMoney2,
+  RosterOrientation,
+  RosterOutputFormat,
+  RosterResidenceOption,
+  RosterResidentScope,
+} from '../lib/residenceRosterExport';
 import { BulkImportModal } from './BulkImportModal';
 import { StatusBadge } from './StatusBadge';
 
@@ -180,6 +191,19 @@ export function StudentsTab({
   const [showRegisterModal, setShowRegisterModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [importModalType, setImportModalType] = useState<'students' | 'tenancyHistory'>('students');
+
+  // Residence Roster & Balances export / print modal state
+  const [showRosterModal, setShowRosterModal] = useState(false);
+  const [rosterResidence, setRosterResidence] =
+    useState<RosterResidenceOption>('All Residences');
+  const [rosterScope, setRosterScope] =
+    useState<RosterResidentScope>('Active Only');
+  const [rosterFormat, setRosterFormat] =
+    useState<RosterOutputFormat>('xlsx');
+  const [rosterOrientation, setRosterOrientation] =
+    useState<RosterOrientation>('landscape');
+  const [rosterExporting, setRosterExporting] = useState(false);
+  const [rosterError, setRosterError] = useState<string | null>(null);
   const [regStudentId, setRegStudentId] = useState('');
   const [regFullName, setRegFullName] = useState('');
   const [regOccupantType, setRegOccupantType] = useState<OccupantType>('Student');
@@ -449,6 +473,75 @@ export function StudentsTab({
     }
     return map;
   }, [students, payments]);
+
+  const rosterDataset = useMemo(() => {
+    if (!showRosterModal) return null;
+    return buildResidenceRosterDataset(
+      students,
+      payments,
+      rosterResidence,
+      rosterScope
+    );
+  }, [showRosterModal, students, payments, rosterResidence, rosterScope]);
+
+  const handleOpenRosterModal = () => {
+    const defaultResidence: RosterResidenceOption =
+      locationFilter === 'Apartment Desa Jati 2' ||
+      locationFilter === 'Nilai Square'
+        ? locationFilter
+        : 'All Residences';
+    setRosterResidence(defaultResidence);
+    setRosterScope('Active Only');
+    setRosterFormat('xlsx');
+    setRosterOrientation('landscape');
+    setRosterError(null);
+    setShowRosterModal(true);
+  };
+
+  const handleExecuteRosterExport = async () => {
+    if (!rosterDataset) return;
+    setRosterError(null);
+
+    if (rosterFormat === 'print') {
+      window.requestAnimationFrame(() => {
+        window.print();
+      });
+      return;
+    }
+
+    if (rosterFormat === 'csv') {
+      try {
+        const filename = exportResidenceRosterCsv(rosterDataset);
+        setFeedbackBanner(
+          `Downloaded ${filename} (${rosterDataset.totals.count} resident${rosterDataset.totals.count === 1 ? '' : 's'}).`
+        );
+        setShowRosterModal(false);
+      } catch (err) {
+        setRosterError(
+          err instanceof Error ? err.message : 'Failed to export CSV roster.'
+        );
+      }
+      return;
+    }
+
+    setRosterExporting(true);
+    try {
+      const filename = await exportResidenceRosterExcel(
+        rosterDataset,
+        rosterOrientation
+      );
+      setFeedbackBanner(
+        `Downloaded ${filename} (${rosterDataset.totals.count} resident${rosterDataset.totals.count === 1 ? '' : 's'}, A4 ${rosterOrientation === 'landscape' ? 'Landscape' : 'Portrait'} print setup).`
+      );
+      setShowRosterModal(false);
+    } catch (err) {
+      setRosterError(
+        err instanceof Error ? err.message : 'Failed to export Excel roster.'
+      );
+    } finally {
+      setRosterExporting(false);
+    }
+  };
 
   const liveStatementStudent = useMemo(() => {
     if (!statementStudent) return null;
@@ -2489,7 +2582,13 @@ export function StudentsTab({
 
   return (
     <div className="space-y-5">
-      <div className={statementStudent ? 'print:hidden space-y-5' : 'space-y-5'}>
+      <div
+        className={
+          statementStudent || showRosterModal
+            ? 'print:hidden space-y-5'
+            : 'space-y-5'
+        }
+      >
       {feedbackBanner && (
         <div className="bg-blue-50 border border-blue-200 text-blue-900 rounded-lg px-4 py-2.5 text-xs font-medium flex items-center justify-between gap-4">
           <span>{feedbackBanner}</span>
@@ -2867,6 +2966,14 @@ export function StudentsTab({
                 <span>Bulk Tenancy History</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={handleOpenRosterModal}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 text-blue-900" />
+              <span>Residence Roster &amp; Balances</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -8942,6 +9049,529 @@ export function StudentsTab({
             </div>
           </form>
         </div>
+      )}
+
+      {/* Residence Roster & Balances Export / A4 Print Modal */}
+      {showRosterModal && rosterDataset && (
+        <>
+          <style media="print">{`
+            @page {
+              size: A4 ${rosterOrientation};
+              margin: 10mm;
+            }
+            @media print {
+              .gis-roster-print-table {
+                width: 100%;
+                table-layout: fixed;
+                border-collapse: collapse;
+              }
+              .gis-roster-print-table thead {
+                display: table-header-group;
+              }
+              .gis-roster-print-table tr {
+                break-inside: avoid;
+                page-break-inside: avoid;
+              }
+              .gis-roster-print-table th,
+              .gis-roster-print-table td {
+                padding: ${rosterOrientation === 'portrait' ? '3px 4px' : '3px 5px'};
+                font-size: ${rosterOrientation === 'portrait' ? '9px' : '10px'};
+                line-height: 1.25;
+                overflow-wrap: anywhere;
+                word-break: break-word;
+                vertical-align: top;
+              }
+            }
+          `}</style>
+
+          {/* Modal Dialog (Screen Only) */}
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4 print:hidden">
+            <div className="w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden rounded-xl bg-white shadow-xl border border-slate-200">
+              <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-blue-900 text-white flex items-center justify-center shrink-0">
+                    <FileSpreadsheet className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-base font-bold text-slate-900 truncate">
+                      Residence Roster &amp; Outstanding Balances
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Download Excel / CSV or print A4 student list with May 2025+ balances
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowRosterModal(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer shrink-0"
+                  aria-label="Close residence roster modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+                {/* Residence Selector */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Residence
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        'Apartment Desa Jati 2',
+                        'Nilai Square',
+                        'All Residences',
+                      ] as RosterResidenceOption[]
+                    ).map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => setRosterResidence(opt)}
+                        className={`px-3 py-2 text-xs font-semibold rounded-lg border text-left transition-colors cursor-pointer ${
+                          rosterResidence === opt
+                            ? 'bg-blue-900 text-white border-blue-900'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Resident Scope */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Resident Scope
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setRosterScope('Active Only')}
+                      className={`px-3 py-2 text-xs font-semibold rounded-lg border text-left transition-colors cursor-pointer ${
+                        rosterScope === 'Active Only'
+                          ? 'bg-blue-50 text-blue-950 border-blue-800'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      Active Residents Only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRosterScope('All Residents')}
+                      className={`px-3 py-2 text-xs font-semibold rounded-lg border text-left transition-colors cursor-pointer ${
+                        rosterScope === 'All Residents'
+                          ? 'bg-blue-50 text-blue-950 border-blue-800'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      All Residents (Active + Checked-Out)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Output Format */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Output Format
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setRosterFormat('xlsx')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        rosterFormat === 'xlsx'
+                          ? 'bg-emerald-50 text-emerald-950 border-emerald-700'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>Excel (.xlsx)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRosterFormat('csv')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        rosterFormat === 'csv'
+                          ? 'bg-emerald-50 text-emerald-950 border-emerald-700'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>CSV (.csv)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRosterFormat('print')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        rosterFormat === 'print'
+                          ? 'bg-blue-50 text-blue-950 border-blue-800'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Print / Save as PDF (A4)</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* A4 Page Orientation */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    A4 Page Orientation{' '}
+                    <span className="font-normal text-slate-500">
+                      (for Print / PDF &amp; Excel print setup)
+                    </span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setRosterOrientation('landscape')}
+                      className={`px-3 py-2 text-xs font-semibold rounded-lg border text-left transition-colors cursor-pointer ${
+                        rosterOrientation === 'landscape'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div>A4 Landscape</div>
+                      <div
+                        className={`text-[11px] font-normal mt-0.5 ${
+                          rosterOrientation === 'landscape'
+                            ? 'text-slate-300'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        Recommended for 12-column roster
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRosterOrientation('portrait')}
+                      className={`px-3 py-2 text-xs font-semibold rounded-lg border text-left transition-colors cursor-pointer ${
+                        rosterOrientation === 'portrait'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div>A4 Portrait</div>
+                      <div
+                        className={`text-[11px] font-normal mt-0.5 ${
+                          rosterOrientation === 'portrait'
+                            ? 'text-slate-300'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        Compact column layout, fit-to-width
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Selection Summary */}
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-700">
+                      Export Preview Summary
+                    </span>
+                    <span className="text-[11px] text-slate-500 font-mono">
+                      Sorted by Unit/Bed ID → Full Name
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 pt-1 tabular-nums">
+                    <div className="bg-white rounded-md border border-slate-200 px-2.5 py-2">
+                      <div className="text-[11px] text-slate-500">Residents</div>
+                      <div className="text-sm font-bold text-slate-900">
+                        {rosterDataset.totals.count}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        {rosterDataset.totals.activeCount} active
+                        {rosterScope === 'All Residents'
+                          ? ` · ${rosterDataset.totals.checkedOutCount} out`
+                          : ''}
+                      </div>
+                    </div>
+                    <div className="bg-white rounded-md border border-slate-200 px-2.5 py-2">
+                      <div className="text-[11px] text-slate-500">With Arrears</div>
+                      <div className="text-sm font-bold text-amber-800">
+                        {rosterDataset.totals.defaulterCount}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        {rosterDataset.totals.count - rosterDataset.totals.defaulterCount}{' '}
+                        settled
+                      </div>
+                    </div>
+                    <div className="bg-white rounded-md border border-slate-200 px-2.5 py-2">
+                      <div className="text-[11px] text-slate-500">Total Outstanding</div>
+                      <div className="text-sm font-bold text-red-700">
+                        RM {formatMoney2(rosterDataset.totals.outstandingBalance)}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        May 2025 onward
+                      </div>
+                    </div>
+                  </div>
+                  {rosterFormat !== 'print' && (
+                    <p className="text-[11px] text-slate-500 font-mono truncate">
+                      File: GIS_Hostel_Roster_{rosterDataset.residenceSlug}_
+                      {rosterDataset.generatedDateISO}.
+                      {rosterFormat === 'xlsx' ? 'xlsx' : 'csv'}
+                    </p>
+                  )}
+                </div>
+
+                {rosterError && (
+                  <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                    {rosterError}
+                  </div>
+                )}
+              </div>
+
+              <div className="shrink-0 px-5 py-3.5 border-t border-slate-200 bg-slate-50/70 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={rosterExporting}
+                  onClick={() => setShowRosterModal(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  disabled={rosterExporting || rosterDataset.rows.length === 0}
+                  onClick={handleExecuteRosterExport}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap"
+                >
+                  {rosterFormat === 'print' ? (
+                    <>
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>
+                        Print / Save PDF (A4{' '}
+                        {rosterOrientation === 'landscape'
+                          ? 'Landscape'
+                          : 'Portrait'}
+                        )
+                      </span>
+                    </>
+                  ) : rosterFormat === 'csv' ? (
+                    <>
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download CSV (.csv)</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-3.5 h-3.5" />
+                      <span>
+                        {rosterExporting
+                          ? 'Generating Excel...'
+                          : 'Download Excel (.xlsx)'}
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Dedicated A4 Fit-to-Page Printable Roster Sheet (Print Only, Zero Signature Blocks) */}
+          <div className="hidden print:block w-full bg-white text-slate-900">
+            <div className="border-b-2 border-slate-900 pb-2 mb-2.5 flex items-end justify-between gap-4">
+              <div>
+                <h1 className="font-display text-sm font-bold text-slate-900 uppercase tracking-tight">
+                  Global Institute of Studies (GIS) Nilai — Student Residence Roster
+                </h1>
+                <p className="text-[10px] font-semibold text-slate-700 mt-0.5">
+                  Residence: {rosterDataset.residenceLabel} · Scope:{' '}
+                  {rosterDataset.scopeLabel} · Billing Period: May 2025 Onward
+                </p>
+              </div>
+              <div className="text-right text-[10px] text-slate-700 tabular-nums shrink-0">
+                <div>
+                  <strong>Generated:</strong> {rosterDataset.generatedDateISO}
+                </div>
+                <div>
+                  <strong>Residents:</strong> {rosterDataset.totals.count} (
+                  {rosterDataset.totals.defaulterCount} owing) ·{' '}
+                  <strong>Total Outstanding:</strong> RM{' '}
+                  {formatMoney2(rosterDataset.totals.outstandingBalance)}
+                </div>
+              </div>
+            </div>
+
+            <table className="gis-roster-print-table border border-slate-400">
+              <colgroup>
+                {rosterOrientation === 'portrait' ? (
+                  <>
+                    <col className="w-[3%]" />
+                    <col className="w-[14%]" />
+                    <col className="w-[9%]" />
+                    <col className="w-[10%]" />
+                    <col className="w-[9%]" />
+                    <col className="w-[8%]" />
+                    <col className="w-[6%]" />
+                    <col className="w-[7%]" />
+                    <col className="w-[7%]" />
+                    <col className="w-[7%]" />
+                    <col className="w-[8%]" />
+                    <col className="w-[12%]" />
+                  </>
+                ) : (
+                  <>
+                    <col className="w-[3%]" />
+                    <col className="w-[15%]" />
+                    <col className="w-[8%]" />
+                    <col className="w-[9%]" />
+                    <col className="w-[10%]" />
+                    <col className="w-[8%]" />
+                    <col className="w-[6%]" />
+                    <col className="w-[7%]" />
+                    <col className="w-[7%]" />
+                    <col className="w-[8%]" />
+                    <col className="w-[8%]" />
+                    <col className="w-[11%]" />
+                  </>
+                )}
+              </colgroup>
+              <thead>
+                <tr className="bg-slate-900 text-white">
+                  <th className="border border-slate-500 text-center font-semibold">
+                    No.
+                  </th>
+                  <th className="border border-slate-500 text-left font-semibold">
+                    Full Name
+                  </th>
+                  <th className="border border-slate-500 text-left font-semibold">
+                    Student ID
+                  </th>
+                  <th className="border border-slate-500 text-left font-semibold">
+                    IC / Passport
+                  </th>
+                  <th className="border border-slate-500 text-left font-semibold">
+                    Residence
+                  </th>
+                  <th className="border border-slate-500 text-left font-semibold">
+                    Unit / Bed ID
+                  </th>
+                  <th className="border border-slate-500 text-center font-semibold">
+                    Status
+                  </th>
+                  <th className="border border-slate-500 text-right font-semibold">
+                    Monthly Rate (RM)
+                  </th>
+                  <th className="border border-slate-500 text-right font-semibold">
+                    Total Billed (RM)
+                  </th>
+                  <th className="border border-slate-500 text-right font-semibold">
+                    Total Paid &amp; Waived (RM)
+                  </th>
+                  <th className="border border-slate-500 text-right font-semibold">
+                    Outstanding Balance (RM)
+                  </th>
+                  <th className="border border-slate-500 text-left font-semibold">
+                    Unpaid Months
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {rosterDataset.rows.map((row, idx) => (
+                  <tr
+                    key={`${row.studentId}-${row.no}`}
+                    className={idx % 2 === 1 ? 'bg-slate-50' : 'bg-white'}
+                  >
+                    <td className="border border-slate-300 text-center tabular-nums">
+                      {row.no}
+                    </td>
+                    <td className="border border-slate-300 font-medium text-slate-900">
+                      {row.fullName}
+                    </td>
+                    <td className="border border-slate-300 font-mono">
+                      {row.studentId}
+                    </td>
+                    <td className="border border-slate-300 font-mono">
+                      {row.icOrPassport}
+                    </td>
+                    <td className="border border-slate-300">{row.residence}</td>
+                    <td className="border border-slate-300 font-mono">
+                      {row.unitBedId}
+                    </td>
+                    <td className="border border-slate-300 text-center">
+                      {row.status}
+                    </td>
+                    <td className="border border-slate-300 text-right tabular-nums">
+                      {formatMoney2(row.monthlyRate)}
+                    </td>
+                    <td className="border border-slate-300 text-right tabular-nums">
+                      {formatMoney2(row.totalBilled)}
+                    </td>
+                    <td className="border border-slate-300 text-right tabular-nums">
+                      {formatMoney2(row.totalPaidAndWaived)}
+                    </td>
+                    <td
+                      className={`border border-slate-300 text-right tabular-nums font-semibold ${
+                        row.outstandingBalance > 0.009
+                          ? 'text-red-700'
+                          : 'text-emerald-700'
+                      }`}
+                    >
+                      {formatMoney2(row.outstandingBalance)}
+                    </td>
+                    <td
+                      className={`border border-slate-300 ${
+                        row.unpaidMonths === 'None (Settled)'
+                          ? 'text-emerald-700'
+                          : 'text-slate-800'
+                      }`}
+                    >
+                      {row.unpaidMonths}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr className="bg-slate-200 font-bold text-slate-900">
+                  <td
+                    colSpan={7}
+                    className="border border-slate-400 text-right uppercase"
+                  >
+                    Total ({rosterDataset.totals.count} Resident
+                    {rosterDataset.totals.count === 1 ? '' : 's'})
+                  </td>
+                  <td className="border border-slate-400 text-right tabular-nums">
+                    {formatMoney2(rosterDataset.totals.monthlyRate)}
+                  </td>
+                  <td className="border border-slate-400 text-right tabular-nums">
+                    {formatMoney2(rosterDataset.totals.totalBilled)}
+                  </td>
+                  <td className="border border-slate-400 text-right tabular-nums">
+                    {formatMoney2(rosterDataset.totals.totalPaidAndWaived)}
+                  </td>
+                  <td
+                    className={`border border-slate-400 text-right tabular-nums ${
+                      rosterDataset.totals.outstandingBalance > 0.009
+                        ? 'text-red-700'
+                        : 'text-emerald-700'
+                    }`}
+                  >
+                    {formatMoney2(rosterDataset.totals.outstandingBalance)}
+                  </td>
+                  <td className="border border-slate-400 text-left">
+                    {rosterDataset.totals.defaulterCount} Owing /{' '}
+                    {rosterDataset.totals.count -
+                      rosterDataset.totals.defaulterCount}{' '}
+                    Settled
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+
+            <p className="mt-2 text-[9px] text-slate-500">
+              GIS Nilai Hostel Management System · Operational Residence Roster
+              (Sorted by Unit / Bed ID, then Full Name · Figures in RM, May 2025
+              onward).
+            </p>
+          </div>
+        </>
       )}
     </div>
   );
